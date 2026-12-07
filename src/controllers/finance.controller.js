@@ -3,8 +3,15 @@ const {
   getDB,
   getUsersCollection,
   getCourseEnrollmentsCollection,
+  getNoticesCollection,
 } = require("../config/db");
-const { sendGuardianFeeReminderEmail } = require("../utils/mailer");
+const { BRANDING } = require("../config/branding");
+const {
+  resolveStudentEmailRecipients,
+  sendGuardianFeeReminderEmail,
+  sendFeeVoucherReceiptEmail,
+  sendCustomStudentNoticeEmail,
+} = require("../utils/mailer");
 const { recordAuditLog } = require("../services/auditLog.service");
 
 const getCategoriesCollection = () => getDB().collection("finance_categories");
@@ -335,6 +342,96 @@ async function createTransaction(req, res) {
     };
 
     const result = await col.insertOne(newTx);
+
+    // Non-blocking automated HTML email receipt for student fee/voucher income transactions
+    if (type === "income") {
+      setImmediate(async () => {
+        try {
+          const sId = String(newTx.studentId || "").trim();
+          const rEmail = String(newTx.recipientEmail || "").trim().toLowerCase();
+          const rUid = String(newTx.recipientUserId || "").trim();
+          const isStudentLinked =
+            newTx.recipientRole === "student" || Boolean(sId || rEmail || rUid);
+
+          if (!isStudentLinked) return;
+
+          const lookupOr = [];
+          if (rUid && ObjectId.isValid(rUid)) lookupOr.push({ _id: new ObjectId(rUid) });
+          if (rEmail) lookupOr.push({ email: rEmail });
+          if (sId) lookupOr.push({ studentId: sId });
+
+          let matchedStudent = null;
+          if (lookupOr.length > 0) {
+            matchedStudent = await getUsersCollection()
+              .findOne({ $or: lookupOr }, { projection: { password: 0, passwordHash: 0 } })
+              .catch(() => null);
+          }
+
+          let fallbackEnrollment = null;
+          if ((!matchedStudent || !matchedStudent.guardianEmail) && (rEmail || sId)) {
+            const enrOr = [];
+            if (rEmail) enrOr.push({ userEmail: rEmail });
+            if (sId) enrOr.push({ studentId: sId });
+            fallbackEnrollment = await getCourseEnrollmentsCollection()
+              .findOne({ $or: enrOr }, { sort: { appliedAt: -1 } })
+              .catch(() => null);
+          }
+
+          const resolvedStudentEmail = String(
+            matchedStudent?.studentEmail || matchedStudent?.email || rEmail || ""
+          )
+            .trim()
+            .toLowerCase();
+          const resolvedGuardianEmail = String(
+            req.body?.guardianEmail ||
+              matchedStudent?.guardianEmail ||
+              fallbackEnrollment?.guardianEmail ||
+              ""
+          )
+            .trim()
+            .toLowerCase();
+          const resolvedRouting =
+            matchedStudent?.guardianEmailRouting ||
+            fallbackEnrollment?.guardianEmailRouting ||
+            "both";
+
+          const { toEmail, ccEmails } = resolveStudentEmailRecipients({
+            studentEmail: resolvedStudentEmail,
+            guardianEmail: resolvedGuardianEmail,
+            routing: resolvedRouting,
+          });
+
+          if (!toEmail) return;
+
+          await sendFeeVoucherReceiptEmail({
+            toEmail,
+            ccEmails,
+            studentName:
+              newTx.receivedFrom ||
+              matchedStudent?.name ||
+              fallbackEnrollment?.userName ||
+              "শিক্ষার্থী",
+            studentId: newTx.studentId || matchedStudent?.studentId || "",
+            voucherNo: newTx.voucherNo,
+            amount: newTx.amount,
+            currency: newTx.currency,
+            date: newTx.date,
+            paymentMethod: newTx.paymentMethod,
+            categoryName: newTx.categoryName,
+            courseTitle: newTx.courseTitle || fallbackEnrollment?.courseTitle || "",
+            salaryMonth: newTx.salaryMonth || "",
+            statusLabel: "পরিশোধিত ও ভাউচার জারি (Paid)",
+            note: newTx.note || "",
+          });
+        } catch (mailErr) {
+          console.warn(
+            "Non-blocking student fee voucher receipt email warning:",
+            mailErr?.message || mailErr
+          );
+        }
+      });
+    }
+
     res.json({
       success: true,
       message: `লেনদেন সফলভাবে সংরক্ষণ করা হয়েছে! ভাউচার নং: ${voucherNo}`,
@@ -742,18 +839,26 @@ async function getStudentFeeStatus(req, res) {
     for (const u of studentUsers) {
       const emailKey = String(u.email || "").toLowerCase().trim();
       const key = emailKey || String(u._id);
-      const primaryCourse =
+      const primaryCourseObj =
         Array.isArray(u.enrolledCourses) && u.enrolledCourses.length > 0
-          ? u.enrolledCourses[0]?.courseTitle || ""
-          : "";
+          ? u.enrolledCourses[0]
+          : null;
+      const primaryCourse = primaryCourseObj?.courseTitle || "";
+      const primaryCourseSlug = primaryCourseObj?.courseSlug || "";
+      const cleanGuardian = String(u.guardianEmail || "").toLowerCase().trim();
       studentMap.set(key, {
         studentUserId: String(u._id),
         studentId: u.studentId || "",
         name: u.name || emailKey,
         email: emailKey,
-        guardianEmail: String(u.guardianEmail || emailKey).toLowerCase().trim(),
+        studentEmail: String(u.studentEmail || emailKey).toLowerCase().trim(),
+        guardianEmail: cleanGuardian || emailKey,
+        rawGuardianEmail: cleanGuardian,
+        hasGuardianEmail: Boolean(cleanGuardian),
+        guardianEmailRouting: u.guardianEmailRouting || "both",
         phone: u.whatsapp || u.phone || "",
         courseTitle: primaryCourse || "নির্ধারিত কোর্স",
+        courseSlug: primaryCourseSlug,
         expectedFee: parseNumericFee(u.monthlyFee, 2000),
         currency: "BDT",
       });
@@ -763,11 +868,18 @@ async function getStudentFeeStatus(req, res) {
       const emailKey = String(enr.userEmail || "").toLowerCase().trim();
       const key = emailKey || String(enr.userId || enr._id);
       const expected = parseNumericFee(enr.paidAmount || enr.fee, 2000);
+      const enrGuardian = String(enr.guardianEmail || "").toLowerCase().trim();
       if (studentMap.has(key)) {
         const cur = studentMap.get(key);
         if (!cur.studentId && enr.studentId) cur.studentId = enr.studentId;
         if (!cur.phone && (enr.whatsapp || enr.phone)) cur.phone = enr.whatsapp || enr.phone;
+        if (!cur.hasGuardianEmail && enrGuardian) {
+          cur.guardianEmail = enrGuardian;
+          cur.rawGuardianEmail = enrGuardian;
+          cur.hasGuardianEmail = true;
+        }
         if (enr.courseTitle) cur.courseTitle = enr.courseTitle;
+        if (enr.courseSlug) cur.courseSlug = enr.courseSlug;
         if (expected > 0) cur.expectedFee = expected;
         if (enr.currency) cur.currency = enr.currency;
       } else {
@@ -776,9 +888,14 @@ async function getStudentFeeStatus(req, res) {
           studentId: enr.studentId || "",
           name: enr.userName || emailKey,
           email: emailKey,
-          guardianEmail: emailKey,
+          studentEmail: String(enr.studentEmail || emailKey).toLowerCase().trim(),
+          guardianEmail: enrGuardian || emailKey,
+          rawGuardianEmail: enrGuardian,
+          hasGuardianEmail: Boolean(enrGuardian),
+          guardianEmailRouting: enr.guardianEmailRouting || "both",
           phone: enr.whatsapp || enr.phone || "",
           courseTitle: enr.courseTitle || "কোর্স",
+          courseSlug: enr.courseSlug || "",
           expectedFee: expected,
           currency: enr.currency || "BDT",
         });
@@ -1020,6 +1137,207 @@ async function remindGuardian(req, res) {
   }
 }
 
+// Custom Due/Information Bulk & Individual Dispatcher — Email + In-App Notice (POST /api/finance/dispatch-student-message)
+async function dispatchStudentMessage(req, res) {
+  try {
+    const body = req.body || {};
+    const recipients = Array.isArray(body.recipients) ? body.recipients.slice(0, 100) : [];
+    const subjectTemplate = String(body.subject || "").trim();
+    const messageTemplate = String(body.messageTemplate || body.message || "").trim();
+    const month = String(body.month || getCurrentMonthKey()).trim();
+    const priority = body.priority === "urgent" ? "urgent" : "normal";
+    const sendEmail = body.sendEmail !== false;
+    const sendNotice = body.sendNotice !== false;
+
+    if (recipients.length === 0) {
+      return res.status(400).json({
+        success: false,
+        message: "অন্তত একজন শিক্ষার্থী নির্বাচন করুন।",
+      });
+    }
+    if (!subjectTemplate) {
+      return res.status(400).json({
+        success: false,
+        message: "বার্তা/নোটিশের বিষয় (Subject) আবশ্যক।",
+      });
+    }
+    if (!messageTemplate) {
+      return res.status(400).json({
+        success: false,
+        message: "বার্তার মূল বিবরণ লিখুন।",
+      });
+    }
+    if (!sendEmail && !sendNotice) {
+      return res.status(400).json({
+        success: false,
+        message: "ইমেইল অথবা ইন-অ্যাপ নোটিশ—অন্তত একটি মাধ্যম নির্বাচন করুন।",
+      });
+    }
+
+    const formatTemplate = (tpl, st) => {
+      const currency = String(st.currency || "BDT").toUpperCase();
+      const dueNum = Number(st.dueAmount ?? st.expectedFee ?? 0);
+      const formattedDue =
+        currency === "USD"
+          ? `$${dueNum.toLocaleString("en-US")}`
+          : `৳${dueNum.toLocaleString("bn-BD")}`;
+
+      return String(tpl || "")
+        .replace(/\{studentName\}/gi, st.studentName || st.name || "শিক্ষার্থী")
+        .replace(/\{studentId\}/gi, st.studentId || "—")
+        .replace(/\{dueAmount\}/gi, formattedDue)
+        .replace(/\{month\}/gi, month)
+        .replace(/\{courseTitle\}/gi, st.courseTitle || "নির্ধারিত কোর্স");
+    };
+
+    const noticesCol = getNoticesCollection();
+    const now = new Date();
+    const year = now.getFullYear();
+    const prefix = BRANDING.shortEn ? BRANDING.shortEn.slice(0, 2).toUpperCase() : "QN";
+    let baseNoticeCount = sendNotice ? await noticesCol.countDocuments() : 0;
+
+    let emailSentCount = 0;
+    let noticeCreatedCount = 0;
+    const failedList = [];
+
+    for (const item of recipients) {
+      const studentName = String(item.studentName || item.name || "শিক্ষার্থী").trim();
+      const studentId = String(item.studentId || "").trim();
+      const studentUserId = String(item.studentUserId || item.userId || "").trim();
+      const studentEmail = String(item.studentEmail || item.email || "").trim().toLowerCase();
+      const guardianEmail = String(item.rawGuardianEmail || item.guardianEmail || "")
+        .trim()
+        .toLowerCase();
+      const routing = item.guardianEmailRouting || "both";
+      const courseTitle = String(item.courseTitle || "").trim();
+      const dueAmount = Number(item.dueAmount ?? item.expectedFee ?? 0);
+      const currency = String(item.currency || "BDT").toUpperCase();
+
+      const resolvedSubject = formatTemplate(subjectTemplate, {
+        ...item,
+        studentName,
+        studentId,
+        courseTitle,
+        dueAmount,
+        currency,
+      });
+      const resolvedBody = formatTemplate(messageTemplate, {
+        ...item,
+        studentName,
+        studentId,
+        courseTitle,
+        dueAmount,
+        currency,
+      });
+
+      if (sendEmail) {
+        const { toEmail, ccEmails } = resolveStudentEmailRecipients({
+          studentEmail,
+          guardianEmail,
+          routing,
+        });
+
+        if (!toEmail) {
+          failedList.push({ name: studentName, reason: "বৈধ ইমেইল পাওয়া যায়নি" });
+        } else {
+          try {
+            await sendCustomStudentNoticeEmail({
+              toEmail,
+              ccEmails,
+              subject: resolvedSubject,
+              bodyText: resolvedBody,
+              studentName,
+              studentId,
+              courseTitle,
+              monthLabel: month,
+              dueAmount,
+              currency,
+              priority,
+            });
+            emailSentCount += 1;
+          } catch (mailErr) {
+            failedList.push({
+              name: studentName,
+              email: toEmail,
+              reason: mailErr?.message || "ইমেইল পাঠানো যায়নি",
+            });
+          }
+        }
+      }
+
+      if (sendNotice && (studentUserId || studentEmail)) {
+        baseNoticeCount += 1;
+        const seq = String(baseNoticeCount).padStart(3, "0");
+        const memoNo = `${prefix}/${year}/ব্যক্তিগত-${seq}`;
+        const publisherIdentity = {
+          userId: String(req.user?.id || req.user?.email || ""),
+          name: String(req.user?.name || "প্রশাসন"),
+          email: String(req.user?.email || "").toLowerCase(),
+          role: String(req.user?.role || "admin").toLowerCase(),
+          readAt: now,
+        };
+
+        await noticesCol.insertOne({
+          memoNo,
+          title: resolvedSubject,
+          subject: resolvedSubject,
+          description: resolvedBody,
+          targetAudience: "individual",
+          targetUserIds: studentUserId ? [studentUserId] : [],
+          targetUserEmails: studentEmail ? [studentEmail] : [],
+          targetStudentSummary: `${studentName}${studentId ? ` (${studentId})` : ""}`,
+          dispatchChannel: sendEmail ? "email_and_notice" : "in_app",
+          priority,
+          attachmentUrl: "",
+          publishedBy: req.user?.name || req.user?.email || "প্রশাসন",
+          publishedByEmail: req.user?.email || "",
+          signatoryName: "",
+          signatoryTitle: "",
+          readBy: [publisherIdentity],
+          acknowledgements: [],
+          createdAt: now,
+          updatedAt: now,
+        });
+        noticeCreatedCount += 1;
+      }
+    }
+
+    await recordAuditLog({
+      actor: req.user,
+      action: "CUSTOM_STUDENT_DISPATCH",
+      target: { type: "student_dispatch", id: month, name: subjectTemplate },
+      details: {
+        recipientCount: recipients.length,
+        sendEmail,
+        sendNotice,
+        emailSentCount,
+        emailFailedCount: failedList.length,
+        noticeCreatedCount,
+      },
+      ip: req.ip,
+    }).catch(() => {});
+
+    const statusSummaryParts = [];
+    if (sendEmail) statusSummaryParts.push(`${emailSentCount}টি ইমেইল`);
+    if (sendNotice) statusSummaryParts.push(`${noticeCreatedCount}টি ইন-অ্যাপ নোটিশ`);
+
+    return res.json({
+      success: true,
+      emailSentCount,
+      emailFailedCount: failedList.length,
+      noticeCreatedCount,
+      failedList,
+      message: `${statusSummaryParts.join(" এবং ")} সফলভাবে পাঠানো হয়েছে!`,
+    });
+  } catch (err) {
+    console.error("dispatchStudentMessage error:", err);
+    return res.status(500).json({
+      success: false,
+      message: "কাস্টম বার্তা ও নোটিশ পাঠাতে সমস্যা হয়েছে।",
+    });
+  }
+}
+
 // Delete Transaction
 async function deleteTransaction(req, res) {
   try {
@@ -1046,5 +1364,6 @@ module.exports = {
   getUserFinanceHistory,
   getStudentFeeStatus,
   remindGuardian,
+  dispatchStudentMessage,
   deleteTransaction,
 };

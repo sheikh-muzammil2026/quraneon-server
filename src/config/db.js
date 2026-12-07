@@ -84,4 +84,5 @@ module.exports = {
   getFinanceCategoriesCollection: () => getDB().collection("finance_categories"),
   getFinanceTransactionsCollection: () => getDB().collection("finance_transactions"),
   getNoticesCollection: () => getDB().collection("notices"),
+  getSystemSettingsCollection: () => getDB().collection("system_settings"),
 };

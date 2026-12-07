@@ -8,9 +8,13 @@ const {
 } = require("../config/db");
 const { recordAuditLog } = require("../services/auditLog.service");
 const { hashPassword } = require("../utils/auth");
-const { verifyEmailWithMx } = require("../utils/emailVerify");
+const { verifyEmailWithMx, validateEmailSyntax } = require("../utils/emailVerify");
 const { generateSixDigitOtp, hashOtpCode, verifyOtpHash } = require("../utils/otp");
-const { sendEnrollmentOtpEmail } = require("../utils/mailer");
+const {
+  sendEnrollmentOtpEmail,
+  resolveStudentEmailRecipients,
+  sendFeeVoucherReceiptEmail,
+} = require("../utils/mailer");
 
 const ENROLLMENT_OTP_PURPOSE = "course_enrollment";
 
@@ -168,6 +172,9 @@ async function submitEnrollment(req, res) {
       userId,
       userName,
       userEmail,
+      studentEmail,
+      guardianEmail,
+      guardianEmailRouting,
       courseId,
       courseSlug,
       courseTitle,
@@ -237,6 +244,24 @@ async function submitEnrollment(req, res) {
     }
 
     const email = emailCheck.normalized;
+
+    let cleanGuardianEmail = "";
+    if (guardianEmail && String(guardianEmail).trim()) {
+      const gCheck = validateEmailSyntax(guardianEmail);
+      if (!gCheck.isValid) {
+        return res.status(400).json({
+          success: false,
+          message: gCheck.message || "অভিভাবকের ইমেইল ঠিকানাটি সঠিক নয়।",
+        });
+      }
+      cleanGuardianEmail = gCheck.normalized;
+    }
+
+    const cleanRouting = ["both", "guardian_only", "student_only"].includes(
+      String(guardianEmailRouting || "").trim()
+    )
+      ? String(guardianEmailRouting).trim()
+      : "both";
 
     // Check if active pending or approved enrollment exists (by courseId OR courseSlug)
     const courseMatchConditions = [];
@@ -355,6 +380,9 @@ async function submitEnrollment(req, res) {
       isGuest: !cleanUserId,
       userName: cleanName,
       userEmail: email,
+      studentEmail: String(studentEmail || email).trim().toLowerCase(),
+      guardianEmail: cleanGuardianEmail,
+      guardianEmailRouting: cleanRouting,
       emailVerified: isEmailVerified,
       emailVerifiedByMx: true,
       verificationMethod,
@@ -585,6 +613,15 @@ async function approveEnrollment(req, res) {
       if (enrollment.languagesUnderstood && !existingUser.languagesUnderstood) {
         profilePatch.languagesUnderstood = enrollment.languagesUnderstood;
       }
+      if (enrollment.guardianEmail) {
+        profilePatch.guardianEmail = String(enrollment.guardianEmail).trim().toLowerCase();
+      }
+      if (enrollment.guardianEmailRouting) {
+        profilePatch.guardianEmailRouting = enrollment.guardianEmailRouting;
+      }
+      if (!existingUser.studentEmail) {
+        profilePatch.studentEmail = userEmail;
+      }
 
       await usersCollection.updateOne(
         { _id: existingUser._id },
@@ -599,6 +636,9 @@ async function approveEnrollment(req, res) {
       const newStudentDoc = {
         name: enrollment.userName,
         email: userEmail,
+        studentEmail: String(enrollment.studentEmail || userEmail).trim().toLowerCase(),
+        guardianEmail: String(enrollment.guardianEmail || "").trim().toLowerCase(),
+        guardianEmailRouting: enrollment.guardianEmailRouting || "both",
         ...(enrollment.passwordHash ? { password: enrollment.passwordHash } : {}),
         role: "student",
         status: "active",
@@ -629,6 +669,7 @@ async function approveEnrollment(req, res) {
 
     // 2b. Auto-record linked income transaction in finance_transactions (idempotent)
     const numericPaid = Number(enrollment.paidAmount) || 0;
+    let recordedVoucherNo = "";
     if (numericPaid > 0) {
       try {
         const txCol = getFinanceTransactionsCollection();
@@ -640,11 +681,14 @@ async function approveEnrollment(req, res) {
           ],
         });
 
-        if (!alreadyRecorded) {
+        if (alreadyRecorded) {
+          recordedVoucherNo = alreadyRecorded.voucherNo || "";
+        } else {
           const txCount = await txCol.countDocuments();
           const year = new Date().getFullYear();
           const seqStr = String(txCount + 1).padStart(4, "0");
           const voucherNo = `VCH-${year}-${seqStr}`;
+          recordedVoucherNo = voucherNo;
 
           await txCol.insertOne({
             voucherNo,
@@ -674,6 +718,40 @@ async function approveEnrollment(req, res) {
         }
       } catch (txErr) {
         console.error("Auto-recording enrollment finance transaction warning:", txErr);
+      }
+
+      // Non-blocking automated HTML email receipt to Guardian (and Student per routing)
+      const resolvedGuardian = String(
+        enrollment.guardianEmail || existingUser?.guardianEmail || ""
+      ).trim().toLowerCase();
+      const resolvedRouting =
+        enrollment.guardianEmailRouting || existingUser?.guardianEmailRouting || "both";
+      const { toEmail, ccEmails } = resolveStudentEmailRecipients({
+        studentEmail: userEmail,
+        guardianEmail: resolvedGuardian,
+        routing: resolvedRouting,
+      });
+
+      if (toEmail) {
+        setImmediate(() => {
+          sendFeeVoucherReceiptEmail({
+            toEmail,
+            ccEmails,
+            studentName: enrollment.userName || "শিক্ষার্থী",
+            studentId,
+            voucherNo: recordedVoucherNo || `ENR-${studentId}`,
+            amount: numericPaid,
+            currency: enrollment.currency || "BDT",
+            date: enrollment.paymentDate || new Date().toISOString().split("T")[0],
+            paymentMethod: enrollment.paymentMethod || "ব্যাংক ট্রান্সফার",
+            categoryName: "কোর্স ভর্তি ফি (অনুমোদিত)",
+            courseTitle: enrollment.courseTitle || "",
+            statusLabel: "ভর্তি ও পেমেন্ট অনুমোদিত",
+            note: `শিক্ষার্থী আইডি: ${studentId}`,
+          }).catch((mailErr) => {
+            console.warn("Non-blocking enrollment approval receipt email failed:", mailErr?.message || mailErr);
+          });
+        });
       }
     }
 

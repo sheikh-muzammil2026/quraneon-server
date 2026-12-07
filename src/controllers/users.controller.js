@@ -11,6 +11,7 @@ const {
 } = require("../config/db");
 const { recordAuditLog, getAuditLogs } = require("../services/auditLog.service");
 const { getCloudinaryConfig, uploadToCloudinary } = require("../utils/cloudinary");
+const { validateEmailSyntax } = require("../utils/emailVerify");
 
 const ALLOWED_AVATAR_MIMES = [
   "data:image/jpeg;base64,",
@@ -628,6 +629,138 @@ async function uploadUserAvatar(req, res) {
   }
 }
 
+// Admin: Update student contact, guardian email & billing metadata (PATCH /api/users/users/:id/contact)
+async function updateUserContact(req, res) {
+  try {
+    const { id } = req.params;
+    if (!id) {
+      return res.status(400).json({ success: false, message: "ব্যবহারকারী আইডি আবশ্যক।" });
+    }
+
+    const usersCollection = getUsersCollection();
+    const filter = ObjectId.isValid(id) ? { _id: new ObjectId(id) } : { _id: id };
+    const existing = await usersCollection.findOne(filter, {
+      projection: { password: 0, passwordHash: 0 },
+    });
+
+    if (!existing) {
+      return res.status(404).json({ success: false, message: "শিক্ষার্থী খুঁজে পাওয়া যায়নি।" });
+    }
+
+    const {
+      guardianEmail,
+      guardianEmailRouting,
+      studentEmail,
+      phone,
+      whatsapp,
+      fatherName,
+      monthlyFee,
+    } = req.body || {};
+
+    const updateFields = { updatedAt: new Date() };
+
+    if (guardianEmail !== undefined) {
+      const cleanG = String(guardianEmail || "").trim().toLowerCase();
+      if (cleanG) {
+        const gCheck = validateEmailSyntax(cleanG);
+        if (!gCheck.isValid) {
+          return res.status(400).json({
+            success: false,
+            message: gCheck.message || "অভিভাবকের ইমেইল ঠিকানাটি সঠিক নয়।",
+          });
+        }
+        updateFields.guardianEmail = gCheck.normalized;
+      } else {
+        updateFields.guardianEmail = "";
+      }
+    }
+
+    if (studentEmail !== undefined) {
+      const cleanS = String(studentEmail || "").trim().toLowerCase();
+      if (cleanS) {
+        const sCheck = validateEmailSyntax(cleanS);
+        if (!sCheck.isValid) {
+          return res.status(400).json({
+            success: false,
+            message: sCheck.message || "শিক্ষার্থীর ইমেইল ঠিকানাটি সঠিক নয়।",
+          });
+        }
+        updateFields.studentEmail = sCheck.normalized;
+      } else {
+        updateFields.studentEmail = "";
+      }
+    }
+
+    if (
+      guardianEmailRouting !== undefined &&
+      ["both", "guardian_only", "student_only"].includes(String(guardianEmailRouting).trim())
+    ) {
+      updateFields.guardianEmailRouting = String(guardianEmailRouting).trim();
+    }
+
+    if (phone !== undefined) updateFields.phone = String(phone || "").trim();
+    if (whatsapp !== undefined) updateFields.whatsapp = String(whatsapp || "").trim();
+    if (fatherName !== undefined) updateFields.fatherName = String(fatherName || "").trim();
+    if (monthlyFee !== undefined && monthlyFee !== "") {
+      const parsedFee = Number(monthlyFee);
+      if (Number.isFinite(parsedFee) && parsedFee >= 0) {
+        updateFields.monthlyFee = parsedFee;
+      }
+    }
+
+    await usersCollection.updateOne(filter, { $set: updateFields });
+
+    // Also keep linked enrollments synced with latest guardianEmail for reporting consistency
+    if (updateFields.guardianEmail !== undefined || updateFields.guardianEmailRouting !== undefined) {
+      const enrollPatch = {};
+      if (updateFields.guardianEmail !== undefined) {
+        enrollPatch.guardianEmail = updateFields.guardianEmail;
+      }
+      if (updateFields.guardianEmailRouting !== undefined) {
+        enrollPatch.guardianEmailRouting = updateFields.guardianEmailRouting;
+      }
+      await getCourseEnrollmentsCollection()
+        .updateMany(
+          {
+            $or: [
+              { userId: String(existing._id) },
+              ...(existing.email ? [{ userEmail: String(existing.email).toLowerCase().trim() }] : []),
+            ],
+          },
+          { $set: enrollPatch }
+        )
+        .catch(() => {});
+    }
+
+    const updated = await usersCollection.findOne(filter, {
+      projection: { password: 0, passwordHash: 0 },
+    });
+
+    await recordAuditLog({
+      actor: req.user,
+      action: "STUDENT_CONTACT_UPDATED",
+      target: { type: "user", id: String(existing._id), name: existing.name || existing.email },
+      details: {
+        guardianEmail: updateFields.guardianEmail,
+        guardianEmailRouting: updateFields.guardianEmailRouting,
+      },
+      ip: req.ip,
+    }).catch(() => {});
+
+    return res.json({
+      success: true,
+      message: "শিক্ষার্থীর অভিভাবক ইমেইল ও যোগাযোগের তথ্য সফলভাবে হালনাগাদ হয়েছে!",
+      user: { ...updated, _id: String(updated._id), id: String(updated._id) },
+    });
+  } catch (error) {
+    console.error("updateUserContact error:", error);
+    return res.status(500).json({
+      success: false,
+      message: "যোগাযোগের তথ্য হালনাগাদ করতে সমস্যা হয়েছে।",
+    });
+  }
+}
+
 module.exports = {
   getDashboardStats,
   getPublicFaculty,
@@ -635,6 +768,7 @@ module.exports = {
   getUserById,
   updateUserRole,
   toggleUserStatus,
+  updateUserContact,
   deleteUser,
   fetchAuditLogs,
   uploadUserAvatar,

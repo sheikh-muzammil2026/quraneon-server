@@ -7,6 +7,7 @@ const {
   getUserById,
   updateUserRole,
   toggleUserStatus,
+  updateUserContact,
   deleteUser,
   fetchAuditLogs,
   uploadUserAvatar,
@@ -25,6 +26,7 @@ router.get("/users", authenticate, requireAdmin, getAllUsers);
 router.get("/users/:id", authenticate, getUserById);
 router.patch("/users/:id/role", authenticate, requireAdmin, updateUserRole);
 router.patch("/users/:id/status", authenticate, requireAdmin, toggleUserStatus);
+router.patch("/users/:id/contact", authenticate, requireAdmin, updateUserContact);
 router.delete("/users/:id", authenticate, requireAdmin, deleteUser);
 router.delete("/:id", authenticate, requireAdmin, deleteUser);
 router.get("/audit-logs", authenticate, requireSuperAdmin, fetchAuditLogs);

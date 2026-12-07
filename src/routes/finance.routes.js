@@ -13,6 +13,7 @@ const {
   getUserFinanceHistory,
   getStudentFeeStatus,
   remindGuardian,
+  dispatchStudentMessage,
   deleteTransaction,
 } = require("../controllers/finance.controller");
 const { authenticate } = require("../middleware/auth.middleware");
@@ -29,6 +30,7 @@ router.get("/lookup-teacher", authenticate, requireAdmin, lookupTeacher);
 router.get("/monthly-report", authenticate, requireAdmin, getMonthlyReport);
 router.get("/student-fee-status", authenticate, requireAdmin, getStudentFeeStatus);
 router.post("/remind-guardian", authenticate, requireAdmin, remindGuardian);
+router.post("/dispatch-student-message", authenticate, requireAdmin, dispatchStudentMessage);
 router.get("/my-history", authenticate, getMyFinanceHistory);
 router.get("/user-history/:userId", authenticate, requireAdmin, getUserFinanceHistory);
 

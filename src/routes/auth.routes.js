@@ -306,6 +306,8 @@ router.get("/profile", async (req, res) => {
         designation: user.designation || "",
         address: user.address || "",
         gender: user.gender || "",
+        guardianEmail: user.guardianEmail || "",
+        guardianEmailRouting: user.guardianEmailRouting || "both",
         paymentDetails: user.paymentDetails || null,
         createdAt: user.createdAt,
       },
@@ -319,7 +321,19 @@ router.get("/profile", async (req, res) => {
 router.put("/profile", async (req, res) => {
   try {
     const usersCollection = getUsersCollection();
-    const { email, name, phone, bio, designation, address, gender, image, paymentDetails } = req.body || {};
+    const {
+      email,
+      name,
+      phone,
+      bio,
+      designation,
+      address,
+      gender,
+      image,
+      paymentDetails,
+      guardianEmail,
+      guardianEmailRouting,
+    } = req.body || {};
     if (!email) {
       return res.status(400).json({ success: false, message: "Email required" });
     }
@@ -332,6 +346,27 @@ router.put("/profile", async (req, res) => {
     if (address !== undefined) updateFields.address = String(address).trim();
     if (gender !== undefined) updateFields.gender = String(gender).trim();
     if (image !== undefined) updateFields.image = image ? String(image).trim() : null;
+    if (guardianEmail !== undefined) {
+      const cleanG = String(guardianEmail || "").trim().toLowerCase();
+      if (cleanG) {
+        const gCheck = validateEmailSyntax(cleanG);
+        if (!gCheck.isValid) {
+          return res.status(400).json({
+            success: false,
+            message: gCheck.message || "অভিভাবকের ইমেইল ঠিকানাটি সঠিক নয়।",
+          });
+        }
+        updateFields.guardianEmail = gCheck.normalized;
+      } else {
+        updateFields.guardianEmail = "";
+      }
+    }
+    if (
+      guardianEmailRouting !== undefined &&
+      ["both", "guardian_only", "student_only"].includes(String(guardianEmailRouting).trim())
+    ) {
+      updateFields.guardianEmailRouting = String(guardianEmailRouting).trim();
+    }
     if (paymentDetails !== undefined) {
       updateFields.paymentDetails = sanitizePaymentDetails(paymentDetails);
     }
@@ -357,6 +392,8 @@ router.put("/profile", async (req, res) => {
         designation: updated.designation || "",
         address: updated.address || "",
         gender: updated.gender || "",
+        guardianEmail: updated.guardianEmail || "",
+        guardianEmailRouting: updated.guardianEmailRouting || "both",
         paymentDetails: updated.paymentDetails || null,
       },
     });

@@ -94,14 +94,21 @@ function buildOtpHtml({ title, greeting, bodyText, otp, expiryText }) {
   `;
 }
 
-async function sendRealMail({ toEmail, subject, html, text, label }) {
+async function sendRealMail({ toEmail, ccEmails = [], subject, html, text, label }) {
   const { fromAddress } = getSmtpConfig();
   const transporter = createTransporter();
+
+  const cleanCc = Array.isArray(ccEmails)
+    ? ccEmails
+        .map((e) => String(e || "").trim().toLowerCase())
+        .filter((e) => e && e.includes("@") && e !== String(toEmail || "").trim().toLowerCase())
+    : [];
 
   try {
     const info = await transporter.sendMail({
       from: fromAddress,
       to: toEmail,
+      ...(cleanCc.length > 0 ? { cc: cleanCc.join(", ") } : {}),
       subject,
       html,
       text,
@@ -117,6 +124,34 @@ async function sendRealMail({ toEmail, subject, html, text, label }) {
     });
     throw error;
   }
+}
+
+function resolveStudentEmailRecipients({ studentEmail = "", guardianEmail = "", routing = "both" }) {
+  const sEmail = String(studentEmail || "").trim().toLowerCase();
+  const gEmail = String(guardianEmail || "").trim().toLowerCase();
+  const validS = sEmail && sEmail.includes("@") ? sEmail : "";
+  const validG = gEmail && gEmail.includes("@") ? gEmail : "";
+  const mode = String(routing || "both").toLowerCase().trim();
+
+  if (mode === "guardian_only") {
+    return { toEmail: validG || validS, ccEmails: [] };
+  }
+  if (mode === "student_only") {
+    return { toEmail: validS || validG, ccEmails: [] };
+  }
+  // Default ("both"): prioritize Guardian email as primary recipient, CC student if different
+  if (validG && validS && validG !== validS) {
+    return { toEmail: validG, ccEmails: [validS] };
+  }
+  return { toEmail: validG || validS, ccEmails: [] };
+}
+
+function escapeHtml(str) {
+  return String(str ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
 }
 
 async function sendOtpEmail({ toEmail, otp, userName }) {
@@ -285,12 +320,194 @@ async function sendGuardianFeeReminderEmail({
   });
 }
 
+async function sendFeeVoucherReceiptEmail({
+  toEmail,
+  ccEmails = [],
+  studentName = "শিক্ষার্থী",
+  studentId = "",
+  voucherNo = "",
+  amount = 0,
+  currency = "BDT",
+  date = "",
+  paymentMethod = "",
+  categoryName = "কোর্স ফি ও ভর্তি আয়",
+  courseTitle = "",
+  salaryMonth = "",
+  statusLabel = "পরিশোধিত (Paid)",
+  note = "",
+}) {
+  const formattedAmount =
+    String(currency || "BDT").toUpperCase() === "USD"
+      ? `$${Number(amount || 0).toLocaleString("en-US")}`
+      : `৳${Number(amount || 0).toLocaleString("bn-BD")}`;
+
+  const safeName = escapeHtml(studentName);
+  const safeVoucher = escapeHtml(voucherNo || "—");
+  const safeDate = escapeHtml(date || new Date().toISOString().split("T")[0]);
+  const safeMethod = escapeHtml(paymentMethod || "ব্যাংক / অনলাইন");
+  const safeCategory = escapeHtml(categoryName || "কোর্স ফি");
+  const safeCourse = escapeHtml(courseTitle);
+  const safeMonth = escapeHtml(salaryMonth);
+  const safeStatus = escapeHtml(statusLabel);
+  const safeNote = escapeHtml(note);
+
+  const html = `
+    <!DOCTYPE html>
+    <html lang="bn">
+    <head>
+      <meta charset="utf-8">
+      <title>ফি ও ভাউচার রসিদ — ${safeVoucher}</title>
+    </head>
+    <body style="font-family:'Segoe UI',Tahoma,Geneva,Verdana,sans-serif;background-color:#E3F2FD;margin:0;padding:20px;color:#072B66;">
+      <div style="max-width:580px;margin:0 auto;background:#ffffff;border-radius:18px;overflow:hidden;border:1px solid #90CAF9;box-shadow:0 8px 24px rgba(13,71,161,0.12);">
+        <div style="background:linear-gradient(135deg,#072B66 0%,#0D47A1 65%,#2196F3 100%);color:#ffffff;padding:26px 24px;text-align:center;">
+          <h1 style="margin:0;font-size:20px;font-weight:800;">${INSTITUTE_NAME_BN}</h1>
+          <p style="margin:6px 0 0 0;font-size:12px;color:#E3F2FD;">${INSTITUTE_NAME_EN} • অফিসিয়াল পেমেন্ট রসিদ ও ভাউচার</p>
+        </div>
+        <div style="padding:26px 24px;">
+          <p style="font-size:15px;font-weight:700;margin:0 0 10px 0;">আসসালামু আলাইকুম সম্মানিত অভিভাবক,</p>
+          <p style="font-size:14px;line-height:1.7;color:#334155;margin:0 0 16px 0;">
+            আনন্দের সাথে জানানো যাচ্ছে যে, আপনার শিক্ষার্থী <strong>${safeName}</strong>${studentId ? ` (আইডি: ${escapeHtml(studentId)})` : ""}-এর ফি/লেনদেন সফলভাবে রেকর্ড করা হয়েছে। নিচে অফিসিয়াল ভাউচারের বিবরণ দেওয়া হলো:
+          </p>
+          <div style="background:#F4F9FF;border:1px solid #90CAF9;border-radius:14px;padding:18px;margin:16px 0;">
+            <table style="width:100%;border-collapse:collapse;font-size:13px;color:#072B66;">
+              <tr>
+                <td style="padding:6px 0;color:#64748b;">ভাউচার নং:</td>
+                <td style="padding:6px 0;font-weight:800;font-family:monospace;text-align:right;">${safeVoucher}</td>
+              </tr>
+              <tr>
+                <td style="padding:6px 0;color:#64748b;">শিক্ষার্থীর নাম:</td>
+                <td style="padding:6px 0;font-weight:700;text-align:right;">${safeName}</td>
+              </tr>
+              ${studentId ? `<tr><td style="padding:6px 0;color:#64748b;">শিক্ষার্থী আইডি:</td><td style="padding:6px 0;font-weight:700;font-family:monospace;text-align:right;">${escapeHtml(studentId)}</td></tr>` : ""}
+              ${safeCourse ? `<tr><td style="padding:6px 0;color:#64748b;">কোর্স:</td><td style="padding:6px 0;font-weight:700;text-align:right;">${safeCourse}</td></tr>` : ""}
+              <tr>
+                <td style="padding:6px 0;color:#64748b;">খাত / ক্যাটাগরি:</td>
+                <td style="padding:6px 0;font-weight:700;text-align:right;">${safeCategory}</td>
+              </tr>
+              ${safeMonth ? `<tr><td style="padding:6px 0;color:#64748b;">বিলিং মাস:</td><td style="padding:6px 0;font-weight:700;text-align:right;">${safeMonth}</td></tr>` : ""}
+              <tr>
+                <td style="padding:6px 0;color:#64748b;">তারিখ ও মাধ্যম:</td>
+                <td style="padding:6px 0;font-weight:700;text-align:right;">${safeDate} (${safeMethod})</td>
+              </tr>
+              <tr>
+                <td style="padding:6px 0;color:#64748b;">স্ট্যাটাস:</td>
+                <td style="padding:6px 0;font-weight:800;color:#047857;text-align:right;">${safeStatus}</td>
+              </tr>
+              <tr style="border-top:1px solid #90CAF9;">
+                <td style="padding:10px 0 2px 0;font-weight:800;color:#0D47A1;">মোট পরিমাণ:</td>
+                <td style="padding:10px 0 2px 0;font-size:18px;font-weight:900;color:#0D47A1;text-align:right;">${formattedAmount}</td>
+              </tr>
+            </table>
+          </div>
+          ${safeNote ? `<p style="font-size:12px;background:#F8FAFC;border-left:3px solid #2196F3;padding:10px 12px;border-radius:6px;color:#475569;"><strong>নোট:</strong> ${safeNote}</p>` : ""}
+          <p style="font-size:12px;line-height:1.6;color:#64748b;margin:16px 0 0 0;">
+            এটি একটি স্বয়ংক্রিয় অফিসিয়াল ইমেইল রসিদ। যেকোনো প্রয়োজনে আমাদের হোয়াটসঅ্যাপ (${CONTACT_WHATSAPP}) অথবা ইমেইলে (${CONTACT_EMAIL}) যোগাযোগ করুন।
+          </p>
+        </div>
+        <div style="background:#F8FAFC;padding:16px 24px;text-align:center;border-top:1px solid #e2e8f0;font-size:11px;color:#64748b;">
+          <p style="margin:0 0 4px 0;">© ${new Date().getFullYear()} ${INSTITUTE_NAME_BN} (${INSTITUTE_NAME_EN})। সর্বস্বত্ব সংরক্ষিত।</p>
+          <p style="margin:0;">ইমেইল: ${CONTACT_EMAIL} | হোয়াটসঅ্যাপ: ${CONTACT_WHATSAPP}</p>
+        </div>
+      </div>
+    </body>
+    </html>
+  `;
+
+  return sendRealMail({
+    toEmail,
+    ccEmails,
+    subject: `[${INSTITUTE_SHORT_BN}] ফি ও ভাউচার রসিদ (${voucherNo || "Receipt"}) — ${studentName}`,
+    html,
+    text: `[${INSTITUTE_NAME_EN}] আসসালামু আলাইকুম। শিক্ষার্থী ${studentName}${studentId ? ` (ID: ${studentId})` : ""}-এর পেমেন্ট (${formattedAmount}, ভাউচার: ${voucherNo || "—"}, স্ট্যাটাস: ${statusLabel}) সফলভাবে নথিভুক্ত হয়েছে।`,
+    label: "Automated Fee Voucher Receipt",
+  });
+}
+
+async function sendCustomStudentNoticeEmail({
+  toEmail,
+  ccEmails = [],
+  subject = "প্রাতিষ্ঠানিক বিজ্ঞপ্তি",
+  bodyText = "",
+  studentName = "শিক্ষার্থী",
+  studentId = "",
+  courseTitle = "",
+  monthLabel = "",
+  dueAmount = 0,
+  currency = "BDT",
+  priority = "normal",
+}) {
+  const safeSubject = escapeHtml(subject);
+  const safeBodyHtml = escapeHtml(bodyText).replace(/\n/g, "<br/>");
+  const isUrgent = priority === "urgent";
+  const formattedDue =
+    Number(dueAmount) > 0
+      ? String(currency || "BDT").toUpperCase() === "USD"
+        ? `$${Number(dueAmount).toLocaleString("en-US")}`
+        : `৳${Number(dueAmount).toLocaleString("bn-BD")}`
+      : "";
+
+  const html = `
+    <!DOCTYPE html>
+    <html lang="bn">
+    <head>
+      <meta charset="utf-8">
+      <title>${safeSubject}</title>
+    </head>
+    <body style="font-family:'Segoe UI',Tahoma,Geneva,Verdana,sans-serif;background-color:#E3F2FD;margin:0;padding:20px;color:#072B66;">
+      <div style="max-width:580px;margin:0 auto;background:#ffffff;border-radius:18px;overflow:hidden;border:1px solid #90CAF9;box-shadow:0 8px 24px rgba(13,71,161,0.12);">
+        <div style="background:${isUrgent ? "linear-gradient(135deg,#9f1239 0%,#be123c 60%,#0D47A1 100%)" : "linear-gradient(135deg,#072B66 0%,#0D47A1 65%,#2196F3 100%)"};color:#ffffff;padding:26px 24px;text-align:center;">
+          <h1 style="margin:0;font-size:20px;font-weight:800;">${INSTITUTE_NAME_BN}</h1>
+          <p style="margin:6px 0 0 0;font-size:12px;color:#E3F2FD;">${INSTITUTE_NAME_EN} • ${isUrgent ? "জরুরি প্রাতিষ্ঠানিক বার্তা" : "প্রাতিষ্ঠানিক নোটিশ ও আপডেট"}</p>
+        </div>
+        <div style="padding:26px 24px;">
+          <div style="background:#F4F9FF;border-left:4px solid ${isUrgent ? "#e11d48" : "#0D47A1"};border-radius:0 10px 10px 0;padding:12px 16px;margin:0 0 18px 0;">
+            <p style="margin:0;font-size:14px;font-weight:800;color:#072B66;">বিষয়: ${safeSubject}</p>
+            <p style="margin:4px 0 0 0;font-size:12px;color:#475569;">
+              শিক্ষার্থী: <strong>${escapeHtml(studentName)}</strong>${studentId ? ` (আইডি: ${escapeHtml(studentId)})` : ""}${courseTitle ? ` • ${escapeHtml(courseTitle)}` : ""}
+            </p>
+          </div>
+          <div style="font-size:14px;line-height:1.85;color:#1e293b;margin:0 0 18px 0;">
+            ${safeBodyHtml}
+          </div>
+          ${
+            formattedDue
+              ? `<div style="background:#FFF1F2;border:1px solid #FECDD3;border-radius:12px;padding:12px 16px;margin:0 0 16px 0;font-size:13px;color:#9f1239;">
+                  <strong>বকেয়া তথ্য${monthLabel ? ` (${escapeHtml(monthLabel)})` : ""}:</strong> ${formattedDue}
+                </div>`
+              : ""
+          }
+          <p style="font-size:12px;color:#64748b;margin:14px 0 0 0;">
+            এই বার্তাটি শিক্ষার্থীর ড্যাশবোর্ড নোটিশবোর্ডেও সংরক্ষিত রয়েছে। যোগাযোগ: ${CONTACT_EMAIL} | হোয়াটসঅ্যাপ: ${CONTACT_WHATSAPP}
+          </p>
+        </div>
+        <div style="background:#F8FAFC;padding:16px 24px;text-align:center;border-top:1px solid #e2e8f0;font-size:11px;color:#64748b;">
+          <p style="margin:0 0 4px 0;">© ${new Date().getFullYear()} ${INSTITUTE_NAME_BN} (${INSTITUTE_NAME_EN})। সর্বস্বত্ব সংরক্ষিত।</p>
+        </div>
+      </div>
+    </body>
+    </html>
+  `;
+
+  return sendRealMail({
+    toEmail,
+    ccEmails,
+    subject: `[${INSTITUTE_SHORT_BN}] ${subject}`,
+    html,
+    text: `[${INSTITUTE_NAME_EN}] ${subject}\n\n${bodyText}\n\nযোগাযোগ: ${CONTACT_EMAIL} | ${CONTACT_WHATSAPP}`,
+    label: "Custom Student Notice Email",
+  });
+}
+
 module.exports = {
   verifySmtpConnection,
+  resolveStudentEmailRecipients,
   sendOtpEmail,
   sendPasswordResetEmail,
   sendEnrollmentOtpEmail,
   sendRegisterOtpEmail,
   sendTeacherApplicationOtpEmail,
   sendGuardianFeeReminderEmail,
+  sendFeeVoucherReceiptEmail,
+  sendCustomStudentNoticeEmail,
 };

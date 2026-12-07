@@ -1,5 +1,11 @@
 const { ObjectId } = require("mongodb");
 const { getTeacherLeavesCollection } = require("../config/db");
+const { getActiveLeavePolicy } = require("./leavePolicy.controller");
+
+const toBengaliDigits = (value) => {
+  const digits = ["০", "১", "২", "৩", "৪", "৫", "৬", "৭", "৮", "৯"];
+  return String(value ?? "").replace(/\d/g, (d) => digits[Number(d)]);
+};
 
 /**
  * Get teacher leaves with role-based and status filters
@@ -110,7 +116,11 @@ exports.submitLeave = async (req, res) => {
       return res.status(400).json({ success: false, message: "ছুটি সমাপ্তির তারিখ শুরুর তারিখের পূর্ববর্তী হতে পারে না।" });
     }
 
-    // 7-day rule check
+    // Dynamic advance notice & emergency policy check from DB
+    const leavePolicy = await getActiveLeavePolicy();
+    const advanceNoticeDays = Number(leavePolicy?.limits?.advanceNoticeDays ?? 7);
+    const allowEmergencyLeave = leavePolicy?.limits?.allowEmergencyLeave !== false;
+
     const today = new Date();
     today.setHours(0, 0, 0, 0);
     const startCompare = new Date(startDate);
@@ -118,10 +128,20 @@ exports.submitLeave = async (req, res) => {
 
     const diffDays = Math.round((startCompare.getTime() - today.getTime()) / (1000 * 60 * 60 * 24));
 
-    if (!isEmergency && diffDays < 7) {
+    if (isEmergency && !allowEmergencyLeave) {
       return res.status(400).json({
         success: false,
-        message: "সাধারণ ছুটির জন্য কমপক্ষে ৭ দিন পূর্বে আবেদন করা আবশ্যক। জরুরি পরিস্থিতিতে 'জরুরি ছুটি' অপশনটি নির্বাচন করে সঠিক কারণ উল্লেখ করুন।",
+        message: "বর্তমান প্রাতিষ্ঠানিক নীতিমালা অনুযায়ী জরুরি ছুটির আবেদন সাময়িকভাবে বন্ধ রয়েছে। অনুগ্রহ করে প্রশাসনের সাথে যোগাযোগ করুন।",
+      });
+    }
+
+    if (!isEmergency && advanceNoticeDays > 0 && diffDays < advanceNoticeDays) {
+      const noticeDaysBn = toBengaliDigits(advanceNoticeDays);
+      return res.status(400).json({
+        success: false,
+        message: allowEmergencyLeave
+          ? `সাধারণ ছুটির জন্য কমপক্ষে ${noticeDaysBn} দিন পূর্বে আবেদন করা আবশ্যক। জরুরি পরিস্থিতিতে 'জরুরি ছুটি' অপশনটি নির্বাচন করে সঠিক কারণ উল্লেখ করুন।`
+          : `সাধারণ ছুটির জন্য কমপক্ষে ${noticeDaysBn} দিন পূর্বে আবেদন করা আবশ্যক।`,
       });
     }
 
@@ -150,6 +170,9 @@ exports.submitLeave = async (req, res) => {
       startDate,
       endDate,
       daysCount,
+      totalDays: daysCount,
+      appliedDaysInAdvance: diffDays,
+      requiredNoticeDays: advanceNoticeDays,
       isEmergency: Boolean(isEmergency),
       emergencyReason: isEmergency ? String(emergencyReason || reason).trim() : "",
       reason: String(reason).trim(),
