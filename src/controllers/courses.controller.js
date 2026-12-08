@@ -30,9 +30,9 @@ function extractHourlyRate(doc) {
 function sanitizeModeLabel(value) {
   return String(value)
     .trim()
-    .replace(/১-অন-১/g, "১-টু-১")
-    .replace(/ওয়ান-অন-ওয়ান|ওয়ান-অন-ওয়ান/g, "ওয়ান-টু-ওয়ান")
-    .replace(/1-on-1|1\s+on\s+1|one-on-one/gi, "1-to-1");
+    .replace(/১-অন-১|১-টু-১|১\s+টু\s+১/g, "ওয়ান টু ওয়ান")
+    .replace(/ওয়ান-অন-ওয়ান|ওয়ান-অন-ওয়ান|ওয়ান-টু-ওয়ান|ওয়ান-টু-ওয়ান/g, "ওয়ান টু ওয়ান")
+    .replace(/1-on-1|1\s+on\s+1|1-to-1|1\s+to\s+1|one-on-one/gi, "One-to-One");
 }
 
 function normalizeCourseModes(rawModes, fallbackLabel) {
@@ -43,9 +43,9 @@ function normalizeCourseModes(rawModes, fallbackLabel) {
     return rawModes.split(",").map(sanitizeModeLabel).filter(Boolean);
   }
   if (fallbackLabel && /গ্রুপ|group/i.test(fallbackLabel)) {
-    return ["১-টু-১ প্রাইভেট ক্লাস", "গ্রুপ ব্যাচ"];
+    return ["ওয়ান টু ওয়ান প্রাইভেট ক্লাস", "গ্রুপ ব্যাচ"];
   }
-  return ["১-টু-১ প্রাইভেট ক্লাস"];
+  return ["ওয়ান টু ওয়ান প্রাইভেট ক্লাস"];
 }
 
 const COURSE_DEPARTMENTS = [
@@ -127,7 +127,7 @@ function normalizeCourse(doc) {
   const features = Array.isArray(doc.features) && doc.features.length > 0
     ? doc.features
     : [
-        "৪৫ মিনিটের সরাসরি ইন্টারঅ্যাক্টিভ ১-টু-১ লাইভ ক্লাস",
+        "৪৫ মিনিটের সরাসরি ইন্টারঅ্যাক্টিভ ওয়ান টু ওয়ান লাইভ ক্লাস",
         "অভিজ্ঞ ও আন্তর্জাতিক সনদপ্রাপ্ত উস্তাদদের তত্ত্বাবধান",
         "পুরুষ ও মহিলা শিক্ষার্থীদের জন্য সম্পূর্ণ স্বতন্ত্র ব্যাচ",
         "কোর্স শেষে ভেরিফাইড ডিজিটাল সার্টিফিকেট",
@@ -149,7 +149,7 @@ function normalizeCourse(doc) {
     level: doc.level || "Beginner",
     classDuration: doc.classDuration || "৪৫ মিনিট",
     duration: doc.duration || "৩ মাস (৩৬টি ক্লাস)",
-    lessons: doc.lessons || "৩৬টি লাইভ ওয়ান-টু-ওয়ান ক্লাস",
+    lessons: doc.lessons || "৩৬টি লাইভ ওয়ান টু ওয়ান ক্লাস",
     schedule: doc.schedule || "সপ্তাহে ৪ দিন (সুবিধাজনক সময়)",
     classPlatform: doc.classPlatform || "গুগল মিট / জুম লাইভ",
     batchSize: doc.batchSize || "নমনীয় ব্যাচ ও ব্যক্তিগত তত্ত্বাবধান",
@@ -401,7 +401,7 @@ async function createCourse(req, res) {
           .map((f) => f.trim())
           .filter(Boolean)
       : [
-          "৪৫ মিনিটের সরাসরি ইন্টারঅ্যাক্টিভ ১-টু-১ লাইভ ক্লাস",
+          "৪৫ মিনিটের সরাসরি ইন্টারঅ্যাক্টিভ ওয়ান টু ওয়ান লাইভ ক্লাস",
           "ডিজিটাল কালার-কোডেড শিট ও পিডিএফ সহায়িকা",
           "নারী ও পুরুষ শিক্ষার্থীদের জন্য সম্পূর্ণ স্বতন্ত্র ব্যাচ",
           "কোর্স সমাপনী মূল্যায়ন ও ভেরিফাইড সার্টিফিকেট",
@@ -426,7 +426,7 @@ async function createCourse(req, res) {
       level: (body.level || "Beginner").trim(),
       classDuration: (body.classDuration || "৪৫ মিনিট").trim(),
       duration: (body.duration || "৩ মাস (৩৬টি ক্লাস)").trim(),
-      lessons: (body.lessons || "৩৬টি লাইভ ওয়ান-টু-ওয়ান ক্লাস").trim(),
+      lessons: (body.lessons || "৩৬টি লাইভ ওয়ান টু ওয়ান ক্লাস").trim(),
       schedule: (body.schedule || "সপ্তাহে ৪ দিন (সুবিধাজনক সময়)").trim(),
       classPlatform: (body.classPlatform || "গুগল মিট / জুম লাইভ").trim(),
       batchSize: (body.batchSize || "নমনীয় ব্যাচ ও ব্যক্তিগত তত্ত্বাবধান").trim(),

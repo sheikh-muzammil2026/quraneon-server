@@ -10,7 +10,10 @@ const { recordAuditLog } = require("../services/auditLog.service");
 const { hashPassword } = require("../utils/auth");
 const { verifyEmailWithMx } = require("../utils/emailVerify");
 const { generateSixDigitOtp, hashOtpCode, verifyOtpHash } = require("../utils/otp");
-const { sendTeacherApplicationOtpEmail } = require("../utils/mailer");
+const {
+  sendTeacherApplicationOtpEmail,
+  sendTeacherWelcomeEmail,
+} = require("../utils/mailer");
 const {
   getCloudinaryConfig,
   uploadToCloudinary,
@@ -686,6 +689,18 @@ async function approveApplication(req, res) {
         updatedAt: new Date(),
       });
     }
+
+    // 2b. Non-blocking automated Welcome Email to the approved teacher
+    setImmediate(() => {
+      sendTeacherWelcomeEmail({
+        toEmail: userEmail,
+        teacherName: application.name || "Instructor",
+        teacherId,
+        department: application.department || "",
+      }).catch((mailErr) => {
+        console.warn("Non-blocking teacher welcome email failed:", mailErr?.message || mailErr);
+      });
+    });
 
     // 3. Record audit log
     await recordAuditLog({

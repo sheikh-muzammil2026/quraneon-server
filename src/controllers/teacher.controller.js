@@ -13,6 +13,7 @@ const {
   getTeacherAttendanceCollection,
 } = require("../config/db");
 const { recordAuditLog } = require("../services/auditLog.service");
+const { getTeacherScopedStudents } = require("../utils/teacherScope");
 
 /**
  * POST /api/teacher/attendance
@@ -125,12 +126,16 @@ async function getAttendance(req, res) {
     if (date) filter.date = date;
     if (studentEmail) filter["records.studentEmail"] = studentEmail.toLowerCase().trim();
 
-    // If teacher role, scope to teacher's courses
-    if (req.user?.role === "teacher" && req.user?.teacherId) {
-      filter.$or = [
-        { teacherId: req.user.teacherId },
-        { teacherId: req.user.id },
-      ];
+    // If teacher role, strictly scope to this teacher's attendance records
+    if (String(req.user?.role || "").toLowerCase() === "teacher") {
+      const teacherMatch = [];
+      if (req.user?.id) teacherMatch.push({ teacherId: String(req.user.id) });
+      if (req.user?.teacherId) teacherMatch.push({ teacherId: String(req.user.teacherId) });
+      if (req.user?.email) teacherMatch.push({ teacherEmail: String(req.user.email).toLowerCase().trim() });
+      if (teacherMatch.length === 0) {
+        return res.status(200).json({ success: true, count: 0, records: [] });
+      }
+      filter.$or = teacherMatch;
     }
 
     const attendanceCollection = getAttendanceCollection();
@@ -162,27 +167,124 @@ async function getAttendance(req, res) {
 
 /**
  * GET /api/teacher/students
- * Retrieve enrolled students for teacher's assigned courses
+ * Retrieve enrolled students strictly scoped to the logged-in teacher's
+ * assigned batches and One-to-One pairings (full list only for admin/super_admin).
  */
 async function getTeacherStudents(req, res) {
   try {
     const enrollmentsCollection = getCourseEnrollmentsCollection();
-    const filter = { status: "approved" };
+    const role = String(req.user?.role || "").toLowerCase();
 
-    const students = await enrollmentsCollection.find(filter).toArray().catch(() => []);
+    if (role === "teacher") {
+      const { studentIdStrings, studentEmails, students: assignedUsers, studentAssignmentMap } =
+        await getTeacherScopedStudents(req.user);
+
+      if (studentIdStrings.length === 0 && studentEmails.length === 0) {
+        return res.status(200).json({
+          success: true,
+          count: 0,
+          students: [],
+        });
+      }
+
+      const matchOr = [];
+      if (studentIdStrings.length > 0) {
+        matchOr.push({ userId: { $in: studentIdStrings } });
+      }
+      if (studentEmails.length > 0) {
+        matchOr.push({ userEmail: { $in: studentEmails } });
+        matchOr.push({ studentEmail: { $in: studentEmails } });
+      }
+
+      const matchedEnrollments = await enrollmentsCollection
+        .find({ status: "approved", $or: matchOr }, { projection: { passwordHash: 0 } })
+        .sort({ approvedAt: -1, appliedAt: -1 })
+        .toArray()
+        .catch(() => []);
+
+      const coveredUserIds = new Set();
+      const coveredEmails = new Set();
+
+      const scopedList = matchedEnrollments.map((s) => {
+        const uid = s.userId ? String(s.userId) : "";
+        const email = String(s.userEmail || s.studentEmail || "").toLowerCase().trim();
+        if (uid) coveredUserIds.add(uid);
+        if (email) coveredEmails.add(email);
+        const userAssignments = (uid && studentAssignmentMap.get(uid)) || [];
+        return {
+          id: s._id.toString(),
+          userId: uid,
+          studentId: s.studentId || "—",
+          studentName: s.userName || s.studentName || "শিক্ষার্থী",
+          studentEmail: email,
+          courseId: s.courseSlug || s.courseId || "",
+          courseTitle:
+            s.courseTitle ||
+            userAssignments[0]?.courseTitle ||
+            userAssignments[0]?.name ||
+            "নির্ধারিত কোর্স",
+          teacherName: s.teacherName || req.user?.name || "",
+          enrolledAt: s.approvedAt || s.appliedAt || s.createdAt || "",
+          progress: s.progress || 0,
+          assignmentNames: userAssignments.map((a) => a.name).filter(Boolean),
+        };
+      });
+
+      // Include any active assigned student who has no separate enrollment document
+      for (const st of assignedUsers) {
+        const uid = String(st._id);
+        const email = String(st.email || "").toLowerCase().trim();
+        if (coveredUserIds.has(uid) || (email && coveredEmails.has(email))) {
+          continue;
+        }
+        const userAssignments = studentAssignmentMap.get(uid) || [];
+        const primaryAssign = userAssignments[0] || null;
+        scopedList.push({
+          id: `assigned-${uid}`,
+          userId: uid,
+          studentId: st.studentId || "—",
+          studentName: st.name || "শিক্ষার্থী",
+          studentEmail: email,
+          courseId: primaryAssign ? String(primaryAssign._id) : "",
+          courseTitle:
+            primaryAssign?.courseTitle ||
+            primaryAssign?.name ||
+            "নির্ধারিত কোর্স",
+          teacherName: req.user?.name || "",
+          enrolledAt: primaryAssign?.createdAt || st.createdAt || "",
+          progress: 0,
+          assignmentNames: userAssignments.map((a) => a.name).filter(Boolean),
+        });
+      }
+
+      return res.status(200).json({
+        success: true,
+        count: scopedList.length,
+        students: scopedList,
+      });
+    }
+
+    // Admin / Super Admin view
+    const students = await enrollmentsCollection
+      .find({ status: "approved" }, { projection: { passwordHash: 0 } })
+      .sort({ approvedAt: -1, appliedAt: -1 })
+      .toArray()
+      .catch(() => []);
 
     return res.status(200).json({
       success: true,
       count: students.length,
       students: students.map((s) => ({
         id: s._id.toString(),
-        studentId: s.studentId || "0401",
-        studentName: s.studentName,
-        studentEmail: s.studentEmail,
-        courseId: s.courseId,
-        courseTitle: s.courseTitle,
-        teacherName: s.teacherName,
-        enrolledAt: s.approvedAt || s.createdAt,
+        userId: s.userId ? String(s.userId) : "",
+        studentId: s.studentId || "—",
+        studentName: s.userName || s.studentName || "শিক্ষার্থী",
+        studentEmail: s.userEmail || s.studentEmail || "",
+        courseId: s.courseSlug || s.courseId || "",
+        courseTitle: s.courseTitle || "",
+        teacherName: s.teacherName || "",
+        enrolledAt: s.approvedAt || s.appliedAt || s.createdAt || "",
+        progress: s.progress || 0,
       })),
     });
   } catch (error) {
@@ -284,6 +386,23 @@ async function getSubmissions(req, res) {
     if (courseId) filter.courseId = courseId;
     if (assignmentId) filter.assignmentId = assignmentId;
     if (status) filter.status = status;
+
+    if (String(req.user?.role || "").toLowerCase() === "teacher") {
+      const { studentIdStrings, studentEmails } = await getTeacherScopedStudents(req.user);
+      if (studentIdStrings.length === 0 && studentEmails.length === 0) {
+        return res.status(200).json({ success: true, count: 0, submissions: [] });
+      }
+      const studentOr = [];
+      if (studentIdStrings.length > 0) {
+        studentOr.push({ userId: { $in: studentIdStrings } });
+        studentOr.push({ studentId: { $in: studentIdStrings } });
+      }
+      if (studentEmails.length > 0) {
+        studentOr.push({ studentEmail: { $in: studentEmails } });
+        studentOr.push({ userEmail: { $in: studentEmails } });
+      }
+      filter.$or = studentOr;
+    }
 
     const submissionsCollection = getSubmissionsCollection();
     const submissions = await submissionsCollection

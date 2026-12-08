@@ -12,6 +12,7 @@ const {
 const { recordAuditLog, getAuditLogs } = require("../services/auditLog.service");
 const { getCloudinaryConfig, uploadToCloudinary } = require("../utils/cloudinary");
 const { validateEmailSyntax } = require("../utils/emailVerify");
+const { invalidateAuthUserCache } = require("../middleware/auth.middleware");
 
 const ALLOWED_AVATAR_MIMES = [
   "data:image/jpeg;base64,",
@@ -319,6 +320,8 @@ async function updateUserRole(req, res) {
     const result = await usersCollection.updateOne(query, {
       $set: { role, updatedAt: new Date() },
     });
+    invalidateAuthUserCache(id);
+    if (targetUser?.email) invalidateAuthUserCache(targetUser.email);
 
     // Record audit log
     await recordAuditLog({
@@ -379,6 +382,8 @@ async function toggleUserStatus(req, res) {
     await usersCollection.updateOne(query, {
       $set: { status: newStatus, updatedAt: new Date() },
     });
+    invalidateAuthUserCache(id);
+    if (targetUser?.email) invalidateAuthUserCache(targetUser.email);
 
     // Record audit log
     await recordAuditLog({
@@ -463,6 +468,8 @@ async function deleteUser(req, res) {
     if (result.deletedCount === 0) {
       return res.status(404).json({ success: false, message: "ব্যবহারকারী মুছে ফেলা সম্ভব হয়নি।" });
     }
+    invalidateAuthUserCache(String(targetUser._id));
+    if (targetUser.email) invalidateAuthUserCache(targetUser.email);
 
     const cleanup = {
       deletedApplications: 0,
@@ -709,6 +716,8 @@ async function updateUserContact(req, res) {
     }
 
     await usersCollection.updateOne(filter, { $set: updateFields });
+    invalidateAuthUserCache(id);
+    if (existing?.email) invalidateAuthUserCache(existing.email);
 
     // Also keep linked enrollments synced with latest guardianEmail for reporting consistency
     if (updateFields.guardianEmail !== undefined || updateFields.guardianEmailRouting !== undefined) {

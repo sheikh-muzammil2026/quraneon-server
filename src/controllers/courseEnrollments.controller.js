@@ -14,7 +14,9 @@ const {
   sendEnrollmentOtpEmail,
   resolveStudentEmailRecipients,
   sendFeeVoucherReceiptEmail,
+  sendStudentWelcomeEmail,
 } = require("../utils/mailer");
+const { getTeacherScopedStudents } = require("../utils/teacherScope");
 
 const ENROLLMENT_OTP_PURPOSE = "course_enrollment";
 
@@ -206,18 +208,27 @@ async function submitEnrollment(req, res) {
     const cleanPaymentMethod = String(paymentMethod || "").trim();
     const cleanSenderNumber = String(senderNumber || "").trim();
     const cleanTransactionId = String(transactionId || "").trim();
-    const numericPaidAmount = Number(paidAmount);
-    const cleanCurrency = String(currency || "BDT").trim().toUpperCase() || "BDT";
-    const cleanPaymentDate =
-      paymentDate && String(paymentDate).trim()
-        ? String(paymentDate).trim()
-        : new Date().toISOString().split("T")[0];
+    const parsedPaidAmount = Number(paidAmount);
+    const numericPaidAmount =
+      Number.isFinite(parsedPaidAmount) && parsedPaidAmount > 0 ? parsedPaidAmount : 0;
+    const cleanCurrency = String(currency || "USD").trim().toUpperCase() || "USD";
 
-    if (!cleanPaymentMethod || !cleanSenderNumber || !cleanTransactionId || !numericPaidAmount || numericPaidAmount <= 0) {
+    // Payment submission is optional during course booking.
+    const hasPaymentInfo = Boolean(
+      cleanSenderNumber || cleanTransactionId || numericPaidAmount > 0
+    );
+    const cleanPaymentDate = hasPaymentInfo
+      ? paymentDate && String(paymentDate).trim()
+        ? String(paymentDate).trim()
+        : new Date().toISOString().split("T")[0]
+      : "";
+    const resolvedPaymentStatus = hasPaymentInfo ? "pending" : "unpaid";
+
+    if (hasPaymentInfo && (!cleanTransactionId || numericPaidAmount <= 0)) {
       return res.status(400).json({
         success: false,
         message:
-          "অনুগ্রহ করে সঠিক পেমেন্ট মাধ্যম, প্রেরকের নম্বর/হিসাব, ট্রানজেকশন আইডি এবং প্রদত্ত টাকার পরিমাণ পূরণ করুন।",
+          "পেমেন্ট তথ্য যুক্ত করলে অনুগ্রহ করে সঠিক ট্রানজেকশন আইডি এবং প্রদত্ত টাকার পরিমাণ পূরণ করুন, অথবা পেমেন্ট অংশ খালি রেখে আবেদন করুন।",
       });
     }
 
@@ -293,27 +304,29 @@ async function submitEnrollment(req, res) {
 
     const cleanUserId = userId ? String(userId).trim() : "";
 
-    // Enforce unique Transaction ID across non-rejected enrollments and recorded finance transactions
-    const escapedTxn = cleanTransactionId.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    const txnRegex = { $regex: `^${escapedTxn}$`, $options: "i" };
-    const [dupEnrollmentTxn, dupFinanceTxn] = await Promise.all([
-      enrollmentsCollection.findOne({
-        transactionId: txnRegex,
-        status: { $ne: "rejected" },
-      }),
-      getFinanceTransactionsCollection()
-        .findOne({
-          $or: [{ transactionId: txnRegex }, { reference: txnRegex }],
-        })
-        .catch(() => null),
-    ]);
+    // Enforce unique Transaction ID only when a Transaction ID is actually submitted
+    if (cleanTransactionId) {
+      const escapedTxn = cleanTransactionId.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const txnRegex = { $regex: `^${escapedTxn}$`, $options: "i" };
+      const [dupEnrollmentTxn, dupFinanceTxn] = await Promise.all([
+        enrollmentsCollection.findOne({
+          transactionId: txnRegex,
+          status: { $ne: "rejected" },
+        }),
+        getFinanceTransactionsCollection()
+          .findOne({
+            $or: [{ transactionId: txnRegex }, { reference: txnRegex }],
+          })
+          .catch(() => null),
+      ]);
 
-    if (dupEnrollmentTxn || dupFinanceTxn) {
-      return res.status(409).json({
-        success: false,
-        message:
-          "এই ট্রানজেকশন আইডি (Transaction ID) ইতোমধ্যেই ব্যবহৃত হয়েছে। অনুগ্রহ করে সঠিক ও ইউনিক ট্রানজেকশন আইডি দিন।",
-      });
+      if (dupEnrollmentTxn || dupFinanceTxn) {
+        return res.status(409).json({
+          success: false,
+          message:
+            "এই ট্রানজেকশন আইডি (Transaction ID) ইতোমধ্যেই ব্যবহৃত হয়েছে। অনুগ্রহ করে সঠিক ও ইউনিক ট্রানজেকশন আইডি দিন।",
+        });
+      }
     }
 
     // Check whether user account already exists; require password (min 6 chars) for new student account creation
@@ -399,13 +412,14 @@ async function submitEnrollment(req, res) {
       languagesUnderstood: languagesUnderstood ? String(languagesUnderstood).trim() : "বাংলা",
       preferredSchedule: preferredSchedule ? String(preferredSchedule).trim() : "",
       preferredDays: preferredDays ? String(preferredDays).trim() : "",
-      paymentMethod: cleanPaymentMethod,
-      senderNumber: cleanSenderNumber,
-      transactionId: cleanTransactionId,
+      paymentStatus: resolvedPaymentStatus,
+      paymentMethod: hasPaymentInfo ? cleanPaymentMethod || "The City Bank Limited" : "",
+      senderNumber: hasPaymentInfo ? cleanSenderNumber : "",
+      transactionId: hasPaymentInfo ? cleanTransactionId : "",
       paidAmount: numericPaidAmount,
       currency: cleanCurrency,
       paymentDate: cleanPaymentDate,
-      fee: fee ? String(fee).trim() : `${cleanCurrency} ${numericPaidAmount}`,
+      fee: fee ? String(fee).trim() : numericPaidAmount > 0 ? `${cleanCurrency} ${numericPaidAmount}` : "",
       ...(passwordHash ? { passwordHash } : {}),
       status: "pending",
       adminFeedback: "",
@@ -419,8 +433,9 @@ async function submitEnrollment(req, res) {
 
     res.status(201).json({
       success: true,
-      message:
-        "পেমেন্ট ও ভর্তি আবেদন সফলভাবে জমা হয়েছে! অ্যাডমিন অনুমোদন করার পর আপনি আপনার ইমেইল ও পাসওয়ার্ড দিয়ে লগইন করতে পারবেন।",
+      message: hasPaymentInfo
+        ? "পেমেন্ট ও ভর্তি আবেদন সফলভাবে জমা হয়েছে! অ্যাডমিন অনুমোদন করার পর আপনি আপনার ইমেইল ও পাসওয়ার্ড দিয়ে লগইন করতে পারবেন।"
+        : "আপনার কোর্স বুকিং ও ভর্তি আবেদন সফলভাবে জমা হয়েছে! অ্যাডমিন অনুমোদন করার পর আপনি আপনার ইমেইল ও পাসওয়ার্ড দিয়ে লগইন করতে পারবেন।",
       enrollmentId: result.insertedId.toString(),
       enrollment: safeEnrollment,
     });
@@ -449,6 +464,30 @@ async function getAllEnrollments(req, res) {
       query.courseSlug = courseSlug.trim();
     }
     if (status) query.status = status;
+
+    // Strict server-side isolation: teachers can ONLY view enrollments of their assigned students
+    const callerRole = String(req.user?.role || "").toLowerCase();
+    if (callerRole === "teacher") {
+      const { studentIdStrings, studentEmails } = await getTeacherScopedStudents(req.user);
+      if (studentIdStrings.length === 0 && studentEmails.length === 0) {
+        return res.json({ success: true, count: 0, enrollments: [] });
+      }
+      const scopeOr = [];
+      if (studentIdStrings.length > 0) {
+        scopeOr.push({ userId: { $in: studentIdStrings } });
+      }
+      if (studentEmails.length > 0) {
+        scopeOr.push({ userEmail: { $in: studentEmails } });
+        scopeOr.push({ studentEmail: { $in: studentEmails } });
+      }
+      if (query.$or) {
+        query.$and = [{ $or: query.$or }, { $or: scopeOr }];
+        delete query.$or;
+      } else {
+        query.$or = scopeOr;
+      }
+    }
+
     if (search) {
       const searchOr = [
         { userName: { $regex: search, $options: "i" } },
@@ -457,7 +496,9 @@ async function getAllEnrollments(req, res) {
         { studentId: { $regex: search, $options: "i" } },
         { country: { $regex: search, $options: "i" } },
       ];
-      if (query.$or) {
+      if (query.$and) {
+        query.$and.push({ $or: searchOr });
+      } else if (query.$or) {
         query.$and = [{ $or: query.$or }, { $or: searchOr }];
         delete query.$or;
       } else {
@@ -510,6 +551,22 @@ async function getEnrollmentById(req, res) {
 
     if (!enrollment) {
       return res.status(404).json({ success: false, message: "ভর্তি আবেদনটি খুঁজে পাওয়া যায়নি।" });
+    }
+
+    // Prevent teachers from fetching details of unassigned students by ID
+    if (String(req.user?.role || "").toLowerCase() === "teacher") {
+      const { studentIdStrings, studentEmails } = await getTeacherScopedStudents(req.user);
+      const enrUid = enrollment.userId ? String(enrollment.userId) : "";
+      const enrEmail = String(enrollment.userEmail || enrollment.studentEmail || "").toLowerCase().trim();
+      const allowed =
+        (enrUid && studentIdStrings.includes(enrUid)) ||
+        (enrEmail && studentEmails.includes(enrEmail));
+      if (!allowed) {
+        return res.status(403).json({
+          success: false,
+          message: "এই শিক্ষার্থীর তথ্য দেখার অনুমতি আপনার নেই।",
+        });
+      }
     }
 
     let linkedUser = null;
@@ -570,10 +627,12 @@ async function approveEnrollment(req, res) {
     }
 
     // 1. Update enrollment document
+    const numericPaidPreview = Number(enrollment.paidAmount) || 0;
     await enrollmentsCollection.updateOne(query, {
       $set: {
         status: "approved",
         studentId,
+        paymentStatus: numericPaidPreview > 0 ? "paid" : enrollment.paymentStatus || "unpaid",
         approvedAt: new Date(),
         updatedAt: new Date(),
       },
@@ -754,6 +813,27 @@ async function approveEnrollment(req, res) {
         });
       }
     }
+
+    // 2c. Non-blocking automated Welcome Email to the approved student (CC guardian if different)
+    const guardianForWelcome = String(
+      enrollment.guardianEmail || existingUser?.guardianEmail || ""
+    )
+      .trim()
+      .toLowerCase();
+    const welcomeCc =
+      guardianForWelcome && guardianForWelcome !== userEmail ? [guardianForWelcome] : [];
+    setImmediate(() => {
+      sendStudentWelcomeEmail({
+        toEmail: userEmail,
+        ccEmails: welcomeCc,
+        studentName: enrollment.userName || existingUser?.name || "Student",
+        studentId,
+        courseTitle: enrollment.courseTitle || enrollment.courseSlug || "Course",
+        paymentStatus: numericPaid > 0 ? "paid" : enrollment.paymentStatus || "unpaid",
+      }).catch((mailErr) => {
+        console.warn("Non-blocking student welcome email failed:", mailErr?.message || mailErr);
+      });
+    });
 
     // 3. Record audit log
     await recordAuditLog({

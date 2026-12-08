@@ -30,6 +30,10 @@ async function connectDB() {
     await cl.connect();
     db = cl.db("imadrasah");
     console.log("Successfully connected to MongoDB (imadrasah)");
+    // Ensure core query indexes exist in background without blocking server boot
+    initCoreIndexes().catch((err) => {
+      console.warn("Core MongoDB index initialization warning:", err?.message || err);
+    });
   }
   return db;
 }
@@ -55,11 +59,51 @@ async function initEmailOtpsTTLIndex() {
   }
 }
 
+let coreIndexesInitialized = false;
+async function initCoreIndexes() {
+  if (coreIndexesInitialized) return;
+  coreIndexesInitialized = true;
+  const database = getDB();
+  const tasks = [
+    database.collection("users").createIndex({ email: 1 }),
+    database.collection("users").createIndex({ role: 1, status: 1 }),
+    database.collection("users").createIndex({ studentId: 1 }),
+    database.collection("users").createIndex({ teacherId: 1 }),
+    database.collection("courses").createIndex({ slug: 1 }),
+    database.collection("courses").createIndex({ status: 1, isPublished: 1, createdAt: -1 }),
+    database.collection("courses").createIndex({ createdBy: 1 }),
+    database.collection("course_enrollments").createIndex({ userEmail: 1, status: 1 }),
+    database.collection("course_enrollments").createIndex({ status: 1, appliedAt: -1 }),
+    database.collection("course_enrollments").createIndex({ userId: 1 }),
+    database.collection("course_enrollments").createIndex({ transactionId: 1 }),
+    database.collection("teacher_student_assignments").createIndex({ teacherId: 1, status: 1 }),
+    database.collection("teacher_student_assignments").createIndex({ teacherEmail: 1, status: 1 }),
+    database.collection("teacher_student_assignments").createIndex({ studentIds: 1, status: 1 }),
+    database.collection("attendance_records").createIndex({ courseSlug: 1, date: -1 }),
+    database.collection("attendance_records").createIndex({ teacherId: 1, date: -1 }),
+    database.collection("teacher_attendance").createIndex({ teacherEmail: 1, date: -1 }),
+    database.collection("teacher_attendance").createIndex({ date: -1 }),
+    database.collection("teacher_leaves").createIndex({ teacherEmail: 1, createdAt: -1 }),
+    database.collection("teacher_leaves").createIndex({ status: 1, createdAt: -1 }),
+    database.collection("finance_transactions").createIndex({ date: -1, type: 1 }),
+    database.collection("finance_transactions").createIndex({ recipientEmail: 1, date: -1 }),
+    database.collection("finance_transactions").createIndex({ enrollmentId: 1 }),
+    database.collection("notices").createIndex({ createdAt: -1 }),
+    database.collection("monthly_reports").createIndex({ studentEmail: 1, month: -1 }),
+    database.collection("ebooks").createIndex({ createdAt: -1 }),
+    database.collection("ebooks").createIndex({ category: 1 }),
+    database.collection("audit_logs").createIndex({ timestamp: -1 }),
+    database.collection("contact_messages").createIndex({ createdAt: -1 }),
+  ];
+  await Promise.allSettled(tasks);
+}
+
 module.exports = {
   connectDB,
   getDB,
   getClient,
   initEmailOtpsTTLIndex,
+  initCoreIndexes,
   getCoursesCollection: () => getDB().collection("courses"),
   getEnrolledCollection: () => getDB().collection("enrolled"),
   getEbooksCollection: () => getDB().collection("ebooks"),
@@ -84,5 +128,6 @@ module.exports = {
   getFinanceCategoriesCollection: () => getDB().collection("finance_categories"),
   getFinanceTransactionsCollection: () => getDB().collection("finance_transactions"),
   getNoticesCollection: () => getDB().collection("notices"),
+  getContactMessagesCollection: () => getDB().collection("contact_messages"),
   getSystemSettingsCollection: () => getDB().collection("system_settings"),
 };

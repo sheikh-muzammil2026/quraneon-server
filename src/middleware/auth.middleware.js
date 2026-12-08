@@ -6,6 +6,45 @@
 const { getUsersCollection } = require("../config/db");
 const { ObjectId } = require("mongodb");
 
+// Short-TTL in-memory cache to eliminate redundant MongoDB user lookups
+// across parallel SSR requests while staying fresh on role/status updates.
+const AUTH_CACHE_TTL_MS = 30 * 1000;
+const AUTH_CACHE_MAX_SIZE = 500;
+const authUserCache = new Map();
+
+function getCachedAuthUser(cacheKey) {
+  const entry = authUserCache.get(cacheKey);
+  if (!entry) return null;
+  if (Date.now() > entry.expiresAt) {
+    authUserCache.delete(cacheKey);
+    return null;
+  }
+  return entry.user;
+}
+
+function setCachedAuthUser(userDoc) {
+  if (!userDoc) return;
+  if (authUserCache.size >= AUTH_CACHE_MAX_SIZE) {
+    const oldestKey = authUserCache.keys().next().value;
+    if (oldestKey) authUserCache.delete(oldestKey);
+  }
+  const expiresAt = Date.now() + AUTH_CACHE_TTL_MS;
+  const idKey = userDoc._id ? `id:${String(userDoc._id)}` : null;
+  const emailKey = userDoc.email ? `email:${String(userDoc.email).toLowerCase().trim()}` : null;
+  if (idKey) authUserCache.set(idKey, { user: userDoc, expiresAt });
+  if (emailKey) authUserCache.set(emailKey, { user: userDoc, expiresAt });
+}
+
+function invalidateAuthUserCache(idOrEmail) {
+  if (!idOrEmail) {
+    authUserCache.clear();
+    return;
+  }
+  const clean = String(idOrEmail).trim();
+  authUserCache.delete(`id:${clean}`);
+  authUserCache.delete(`email:${clean.toLowerCase()}`);
+}
+
 async function authenticate(req, res, next) {
   try {
     // 1. Extract from headers or authorization token
@@ -41,15 +80,25 @@ async function authenticate(req, res, next) {
       });
     }
 
-    // Lookup user in MongoDB to ensure account is active and role is fresh
-    const usersCollection = getUsersCollection();
-    const query = userId
-      ? ObjectId.isValid(userId)
-        ? { _id: new ObjectId(userId) }
-        : { _id: userId }
-      : { email };
+    // Lookup user via 30s auth cache first, then MongoDB to ensure account is active and role is fresh
+    const cacheKey = userId ? `id:${String(userId).trim()}` : `email:${email}`;
+    let user = getCachedAuthUser(cacheKey);
 
-    const user = await usersCollection.findOne(query);
+    if (!user) {
+      const usersCollection = getUsersCollection();
+      const query = userId
+        ? ObjectId.isValid(userId)
+          ? { _id: new ObjectId(userId) }
+          : { _id: userId }
+        : { email };
+
+      user = await usersCollection.findOne(query, {
+        projection: { password: 0, passwordHash: 0 },
+      });
+      if (user) {
+        setCachedAuthUser(user);
+      }
+    }
 
     if (!user) {
       // If user provided headers match a valid format, allow graceful fallback
@@ -100,6 +149,21 @@ async function authenticate(req, res, next) {
   }
 }
 
+async function optionalAuthenticate(req, res, next) {
+  const hasAuthSignals = Boolean(
+    req.headers["x-user-id"] ||
+      req.headers["x-user-email"] ||
+      (req.headers.authorization && req.headers.authorization.startsWith("Bearer "))
+  );
+  if (!hasAuthSignals) {
+    req.user = null;
+    return next();
+  }
+  return authenticate(req, res, next);
+}
+
 module.exports = {
   authenticate,
+  optionalAuthenticate,
+  invalidateAuthUserCache,
 };

@@ -96,6 +96,9 @@ async function listAssignments(req, res) {
       if (studentId) query.studentIds = String(studentId);
     } else if (role === "teacher") {
       const teacherOr = [{ teacherId: String(req.user.id) }];
+      if (req.user.teacherId) {
+        teacherOr.push({ teacherId: String(req.user.teacherId) });
+      }
       if (req.user.email) {
         teacherOr.push({ teacherEmail: String(req.user.email).toLowerCase().trim() });
       }
@@ -146,7 +149,7 @@ async function createAssignment(req, res) {
     if (type === "one_to_one" && studentIds.length !== 1) {
       return res.status(400).json({
         success: false,
-        message: "১-টু-১ পেয়ারিংয়ের জন্য ঠিক একজন শিক্ষার্থী নির্বাচন করুন।",
+        message: "ওয়ান টু ওয়ান পেয়ারিংয়ের জন্য ঠিক একজন শিক্ষার্থী নির্বাচন করুন।",
       });
     }
 
@@ -182,7 +185,7 @@ async function createAssignment(req, res) {
       if (existingPair) {
         return res.status(409).json({
           success: false,
-          message: "এই শিক্ষক ও শিক্ষার্থীর মধ্যে ইতোমধ্যেই একটি ১-টু-১ পেয়ারিং রয়েছে।",
+          message: "এই শিক্ষক ও শিক্ষার্থীর মধ্যে ইতোমধ্যেই একটি ওয়ান টু ওয়ান পেয়ারিং রয়েছে।",
         });
       }
     }
@@ -190,7 +193,7 @@ async function createAssignment(req, res) {
     const now = new Date();
     const newDoc = {
       type,
-      name: type === "batch" ? name : name || "১-টু-১ ক্লাস",
+      name: type === "batch" ? name : name || "ওয়ান টু ওয়ান ক্লাস",
       courseTitle,
       schedule,
       teacherId: canonicalTeacherId,
@@ -216,7 +219,7 @@ async function createAssignment(req, res) {
       message:
         type === "batch"
           ? "ব্যাচ তৈরি হয়েছে এবং শিক্ষার্থী-শিক্ষক স্বয়ংক্রিয় মেসেজিং চালু করা হয়েছে।"
-          : "১-টু-১ শিক্ষক-শিক্ষার্থী পেয়ারিং সম্পন্ন হয়েছে এবং সরাসরি মেসেজিং চালু করা হয়েছে।",
+          : "ওয়ান টু ওয়ান শিক্ষক-শিক্ষার্থী পেয়ারিং সম্পন্ন হয়েছে এবং সরাসরি মেসেজিং চালু করা হয়েছে।",
       assignment: enriched,
     });
   } catch (error) {
@@ -282,10 +285,17 @@ async function updateAssignment(req, res) {
       nextStudentIds = nextStudentIds.filter((s) => s !== removeId);
     }
 
+    if (nextStudentIds.length > 0) {
+      const validStudents = await usersCol
+        .find({ _id: { $in: toIdFilters(nextStudentIds) } }, { projection: { _id: 1 } })
+        .toArray();
+      nextStudentIds = Array.from(new Set(validStudents.map((s) => String(s._id))));
+    }
+
     if (existing.type === "one_to_one" && nextStudentIds.length !== 1) {
       return res.status(400).json({
         success: false,
-        message: "১-টু-১ পেয়ারিংয়ে ঠিক একজন শিক্ষার্থী থাকতে হবে।",
+        message: "ওয়ান টু ওয়ান পেয়ারিংয়ে ঠিক একজন শিক্ষার্থী থাকতে হবে।",
       });
     }
 

@@ -2,6 +2,7 @@ const express = require("express");
 const router = express.Router();
 const {
   getContacts,
+  getUnreadMessageCount,
   getConversations,
   getOrCreateConversation,
   getConversationMessages,
@@ -23,6 +24,7 @@ router.delete("/admin/permissions/:permissionId", authenticate, requireSuperAdmi
 
 // 2. Standard Authenticated Messaging Endpoints
 router.post("/heartbeat", authenticate, updateHeartbeat);
+router.get("/unread-count", authenticate, getUnreadMessageCount);
 router.get("/contacts", authenticate, getContacts);
 router.get("/conversations", authenticate, getConversations);
 router.post("/conversations", authenticate, getOrCreateConversation);

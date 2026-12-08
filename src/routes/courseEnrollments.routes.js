@@ -10,14 +10,14 @@ const {
   patchEnrollment,
   deleteEnrollment,
 } = require("../controllers/courseEnrollments.controller");
-const { authenticate } = require("../middleware/auth.middleware");
+const { authenticate, optionalAuthenticate } = require("../middleware/auth.middleware");
 const { requireAdmin } = require("../middleware/rbac.middleware");
 
-// Public/Student: Guest OTP, Submit & List
+// Public/Student: Guest OTP, Submit & List (optionalAuthenticate enforces teacher scoping)
 router.post("/send-otp", sendEnrollmentOtp);
 router.post("/", submitEnrollment);
-router.get("/", getAllEnrollments);
-router.get("/:id", getEnrollmentById);
+router.get("/", optionalAuthenticate, getAllEnrollments);
+router.get("/:id", optionalAuthenticate, getEnrollmentById);
 
 // Admin: Approve, Reject, Unified PATCH, Delete (Protected by RBAC)
 router.patch("/:id", authenticate, requireAdmin, patchEnrollment);

@@ -4,6 +4,8 @@ const {
   getCloudinaryConfig,
   uploadToCloudinary,
   destroyFromCloudinary,
+  parseCloudinaryAssetFromUrl,
+  buildCloudinaryDownloadUrl,
 } = require("../utils/cloudinary");
 const { BRANDING } = require("../config/branding");
 
@@ -153,6 +155,7 @@ async function uploadEbookPdf(req, res) {
       file: fileData,
       folder: "imadrasah/ebooks",
       resourceType: "raw",
+      accessMode: "public",
       publicId: sanitizePdfPublicId(fileName),
     });
 
@@ -248,7 +251,13 @@ async function createEbook(req, res) {
       });
     }
 
-    const coverImage = String(body.coverImage || body.image || DEFAULT_COVER_IMAGE).trim() || DEFAULT_COVER_IMAGE;
+    const coverImage = String(body.coverImage || body.image || "").trim();
+    if (!coverImage) {
+      return res.status(400).json({
+        success: false,
+        message: "অনুগ্রহ করে ই-বুকের একটি কভার ছবি আপলোড করুন অথবা কভার ছবির লিংক দিন।",
+      });
+    }
     const now = new Date();
     const ebookData = {
       title,
@@ -362,9 +371,150 @@ async function deleteEbook(req, res) {
   }
 }
 
+function buildSafeDownloadFilename(title) {
+  const cleaned = String(title || "ebook")
+    .replace(/[\\/:*?"<>|\r\n]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 80);
+  const utf8Name = `${cleaned || "ebook"}.pdf`;
+  const asciiBase = cleaned
+    .replace(/[^\x20-\x7E]/g, "")
+    .replace(/[^a-zA-Z0-9._ -]/g, "")
+    .replace(/\s+/g, "_")
+    .slice(0, 60);
+  const asciiName = `${asciiBase || "quraneon-ebook"}.pdf`;
+  return { asciiName, utf8Name };
+}
+
+/**
+ * GET /api/ebooks/:id/download
+ * Signed Cloudinary proxy / stream endpoint so both existing and newly uploaded PDFs
+ * download cleanly with Content-Disposition: attachment and never hit 401 ACL failure.
+ */
+async function downloadEbookPdf(req, res) {
+  try {
+    const ebooksCollection = getEbooksCollection();
+    const { id } = req.params;
+    if (!ObjectId.isValid(id)) {
+      return res.status(400).json({ success: false, message: "অবৈধ ই-বুক আইডি।" });
+    }
+
+    const ebook = await ebooksCollection.findOne({ _id: new ObjectId(id) });
+    if (!ebook) {
+      return res.status(404).json({ success: false, message: "ই-বুকটি খুঁজে পাওয়া যায়নি।" });
+    }
+
+    const rawPdfUrl = String(ebook.pdfUrl || ebook.downloadUrl || "").trim();
+    const storedPublicId = ebook.pdfPublicId ? String(ebook.pdfPublicId).trim() : "";
+
+    if (!rawPdfUrl && !storedPublicId) {
+      return res.status(404).json({
+        success: false,
+        message: "এই ই-বুকের জন্য কোনো PDF ফাইল যুক্ত করা হয়নি।",
+      });
+    }
+
+    const parsedAsset = parseCloudinaryAssetFromUrl(rawPdfUrl);
+    const isCloudinaryAsset = Boolean(storedPublicId || parsedAsset);
+
+    // Non-Cloudinary external links (e.g. Google Drive) redirect cleanly
+    if (!isCloudinaryAsset) {
+      return res.redirect(302, rawPdfUrl);
+    }
+
+    const candidateUrls = [];
+    const { isConfigured } = getCloudinaryConfig();
+
+    if (isConfigured) {
+      const publicId = storedPublicId || parsedAsset?.publicId || "";
+      const resourceType = parsedAsset?.resourceType || "raw";
+      const deliveryType = parsedAsset?.deliveryType || "upload";
+      const format = parsedAsset?.format || "";
+
+      if (publicId) {
+        const signedPrimary = buildCloudinaryDownloadUrl({
+          publicId,
+          resourceType,
+          type: deliveryType,
+          format,
+          attachment: true,
+        });
+        if (signedPrimary) candidateUrls.push(signedPrimary);
+
+        // Fallback if stored without .pdf or uploaded under image/auto resource type
+        if (resourceType === "raw" && /\.pdf$/i.test(publicId)) {
+          const signedImageFallback = buildCloudinaryDownloadUrl({
+            publicId: publicId.replace(/\.pdf$/i, ""),
+            resourceType: "image",
+            type: deliveryType,
+            format: "pdf",
+            attachment: true,
+          });
+          if (signedImageFallback) candidateUrls.push(signedImageFallback);
+        }
+      }
+    }
+
+    if (rawPdfUrl) {
+      candidateUrls.push(rawPdfUrl);
+    }
+
+    let upstreamRes = null;
+    let lastErrorStatus = 502;
+    let lastErrorText = "";
+
+    for (const targetUrl of candidateUrls) {
+      try {
+        const resp = await fetch(targetUrl, { redirect: "follow" });
+        const contentType = String(resp.headers.get("content-type") || "").toLowerCase();
+        if (resp.ok && !contentType.includes("application/json")) {
+          upstreamRes = resp;
+          break;
+        }
+        lastErrorStatus = resp.status || 502;
+        lastErrorText = await resp.text().catch(() => "");
+      } catch (fetchErr) {
+        lastErrorText = fetchErr?.message || "Fetch error";
+      }
+    }
+
+    if (!upstreamRes) {
+      console.error("E-book PDF download proxy failed:", {
+        ebookId: id,
+        lastErrorStatus,
+        lastErrorText: lastErrorText.slice(0, 300),
+      });
+      return res.status(lastErrorStatus === 404 ? 404 : 502).json({
+        success: false,
+        message: "পিডিএফ ফাইলটি ডাউনলোড করা সম্ভব হয়নি। অনুগ্রহ করে পরে আবার চেষ্টা করুন।",
+      });
+    }
+
+    const pdfBuffer = Buffer.from(await upstreamRes.arrayBuffer());
+    const { asciiName, utf8Name } = buildSafeDownloadFilename(ebook.title || ebook.titleBn);
+
+    res.setHeader("Content-Type", "application/pdf");
+    res.setHeader(
+      "Content-Disposition",
+      `attachment; filename="${asciiName}"; filename*=UTF-8''${encodeURIComponent(utf8Name)}`
+    );
+    res.setHeader("Content-Length", String(pdfBuffer.length));
+    res.setHeader("Cache-Control", "private, max-age=300");
+    return res.status(200).send(pdfBuffer);
+  } catch (error) {
+    console.error("Error downloading eBook PDF:", error);
+    return res.status(500).json({
+      success: false,
+      message: "পিডিএফ ডাউনলোড করতে অভ্যন্তরীণ সমস্যা হয়েছে।",
+    });
+  }
+}
+
 module.exports = {
   getAllEbooks,
   getEbookById,
+  downloadEbookPdf,
   uploadEbookPdf,
   uploadEbookCover,
   createEbook,

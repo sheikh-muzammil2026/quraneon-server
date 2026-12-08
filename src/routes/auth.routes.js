@@ -20,98 +20,14 @@ const { ObjectId } = require("mongodb");
 
 /**
  * POST /api/auth/register
- * Registers user into MongoDB 'users' collection with hashed password
+ * Disabled: Public self-registration is closed; accounts are created upon course enrollment or teacher application approval.
  */
 router.post("/register", async (req, res) => {
-  try {
-    const { name, email, password, role, image, otp, otpCode, phone, country } = req.body || {};
-    const suppliedOtp = otp || otpCode || "";
-
-    if (!name || !email || !password) {
-      return res.status(400).json({
-        success: false,
-        message: "নাম, ইমেইল এবং পাসওয়ার্ড আবশ্যক।",
-      });
-    }
-
-    if (password.length < 6) {
-      return res.status(400).json({
-        success: false,
-        message: "পাসওয়ার্ড কমপক্ষে ৬ অক্ষরের হতে হবে।",
-      });
-    }
-
-    const usersCollection = getUsersCollection();
-    const normalizedEmail = email.toLowerCase().trim();
-
-    // Check duplicate email
-    const existingUser = await usersCollection.findOne({ email: normalizedEmail });
-    if (existingUser) {
-      return res.status(409).json({
-        success: false,
-        message: "এই ইমেইল দিয়ে ইতিমধ্যে একটি অ্যাকাউন্ট তৈরি করা আছে।",
-      });
-    }
-
-    // Verify 6-digit registration OTP when supplied
-    let emailVerified = false;
-    if (suppliedOtp && String(suppliedOtp).trim()) {
-      await initEmailOtpsTTLIndex();
-      const otpsCol = getEmailOtpsCollection();
-      const otpRecord = await otpsCol.findOne({ email: normalizedEmail, purpose: "register" });
-      if (!otpRecord || (otpRecord.expiresAt && new Date(otpRecord.expiresAt) < new Date())) {
-        return res.status(400).json({
-          success: false,
-          message: "ওটিপি কোডের মেয়াদ শেষ হয়ে গেছে। নতুন কোড পাঠান।",
-        });
-      }
-      if (!verifyOtpHash(normalizedEmail, String(suppliedOtp).trim(), "register", otpRecord.otpHash)) {
-        return res.status(400).json({
-          success: false,
-          message: "ভুল ভেরিফিকেশন কোড। অনুগ্রহ করে সঠিক ৬ ডিজিটের কোড দিন।",
-        });
-      }
-      await otpsCol.deleteOne({ _id: otpRecord._id });
-      emailVerified = true;
-    }
-
-    // Hash password & insert into 'users' collection
-    const hashedPassword = hashPassword(password);
-    const newUser = {
-      name: name.trim(),
-      email: normalizedEmail,
-      password: hashedPassword,
-      role: role || "student",
-      status: "active",
-      emailVerified,
-      phone: phone ? String(phone).trim() : "",
-      country: country ? String(country).trim() : "",
-      image: image ? String(image).trim() : null,
-      createdAt: new Date(),
-      updatedAt: new Date(),
-    };
-
-    const result = await usersCollection.insertOne(newUser);
-
-    return res.status(201).json({
-      success: true,
-      message: "নিবন্ধন সফলভাবে সম্পন্ন হয়েছে!",
-      user: {
-        id: result.insertedId,
-        name: newUser.name,
-        email: newUser.email,
-        role: newUser.role,
-        image: newUser.image,
-      },
-    });
-  } catch (error) {
-    console.error("Registration error:", error);
-    return res.status(500).json({
-      success: false,
-      message: "নিবন্ধন সম্পন্ন করতে ব্যর্থ হয়েছে। দয়া করে আবার চেষ্টা করুন।",
-      error: error.message,
-    });
-  }
+  return res.status(403).json({
+    success: false,
+    message:
+      "পাবলিক রেজিস্ট্রেশন বন্ধ রয়েছে। কোর্সে ভর্তি আবেদন অথবা শিক্ষক নিয়োগ আবেদন অনুমোদিত হলে স্বয়ংক্রিয়ভাবে অ্যাকাউন্ট তৈরি হয়।",
+  });
 });
 
 /**
@@ -430,64 +346,12 @@ router.post("/change-password", async (req, res) => {
   }
 });
 
-// Send 6-digit registration OTP
+// Send 6-digit registration OTP (disabled with public registration)
 router.post("/send-register-otp", async (req, res) => {
-  try {
-    const { email, name } = req.body || {};
-    if (!email) {
-      return res.status(400).json({ success: false, message: "ইমেইল ঠিকানা আবশ্যক।" });
-    }
-    const emailCheck = await verifyEmailWithMx(email);
-    if (!emailCheck.isValid) {
-      return res.status(400).json({
-        success: false,
-        message: emailCheck.message || "অনুগ্রহ করে একটি সঠিক ও বৈধ ইমেইল ঠিকানা দিন।",
-      });
-    }
-
-    const normalizedEmail = emailCheck.normalized;
-    const usersCollection = getUsersCollection();
-    const existing = await usersCollection.findOne({ email: normalizedEmail });
-    if (existing) {
-      return res.status(409).json({
-        success: false,
-        message: "এই ইমেইল দিয়ে ইতিমধ্যে একটি অ্যাকাউন্ট তৈরি করা আছে। অনুগ্রহ করে লগইন করুন।",
-      });
-    }
-
-    await initEmailOtpsTTLIndex();
-    const otpsCol = getEmailOtpsCollection();
-    const otp = generateSixDigitOtp();
-    const otpHash = hashOtpCode(normalizedEmail, otp, "register");
-    const now = new Date();
-    const expiresAt = new Date(now.getTime() + 10 * 60 * 1000);
-
-    await otpsCol.updateOne(
-      { email: normalizedEmail, purpose: "register" },
-      {
-        $set: { email: normalizedEmail, purpose: "register", otpHash, expiresAt, lastSentAt: now, updatedAt: now },
-        $setOnInsert: { createdAt: now },
-      },
-      { upsert: true }
-    );
-
-    const mailRes = await sendRegisterOtpEmail({ toEmail: normalizedEmail, otp, userName: name || "" });
-    return res.json({
-      success: true,
-      message: "আপনার ইমেইলে ৬ ডিজিটের ভেরিফিকেশন কোড পাঠানো হয়েছে।",
-      messageId: mailRes?.messageId || null,
-    });
-  } catch (error) {
-    console.error("POST /send-register-otp error:", error);
-    const status = error?.code === "SMTP_NOT_CONFIGURED" ? 503 : 500;
-    return res.status(status).json({
-      success: false,
-      message:
-        error?.code === "SMTP_NOT_CONFIGURED"
-          ? error.message
-          : "ইমেইলে ওটিপি পাঠানো সম্ভব হয়নি। অনুগ্রহ করে কিছুক্ষণ পর আবার চেষ্টা করুন।",
-    });
-  }
+  return res.status(403).json({
+    success: false,
+    message: "পাবলিক রেজিস্ট্রেশন বন্ধ রয়েছে।",
+  });
 });
 
 // Forgot password — sends 6-digit reset OTP

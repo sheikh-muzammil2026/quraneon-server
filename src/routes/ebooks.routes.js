@@ -3,6 +3,7 @@ const router = express.Router();
 const {
   getAllEbooks,
   getEbookById,
+  downloadEbookPdf,
   uploadEbookPdf,
   uploadEbookCover,
   createEbook,
@@ -14,6 +15,7 @@ const { requireAdmin } = require("../middleware/rbac.middleware");
 
 // Public
 router.get("/", getAllEbooks);
+router.get("/:id/download", downloadEbookPdf);
 router.get("/:id", getEbookById);
 
 // Admin Protected

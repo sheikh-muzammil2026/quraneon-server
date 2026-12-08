@@ -94,7 +94,7 @@ function buildOtpHtml({ title, greeting, bodyText, otp, expiryText }) {
   `;
 }
 
-async function sendRealMail({ toEmail, ccEmails = [], subject, html, text, label }) {
+async function sendRealMail({ toEmail, ccEmails = [], replyTo = "", subject, html, text, label }) {
   const { fromAddress } = getSmtpConfig();
   const transporter = createTransporter();
 
@@ -104,11 +104,14 @@ async function sendRealMail({ toEmail, ccEmails = [], subject, html, text, label
         .filter((e) => e && e.includes("@") && e !== String(toEmail || "").trim().toLowerCase())
     : [];
 
+  const cleanReplyTo = String(replyTo || "").trim();
+
   try {
     const info = await transporter.sendMail({
       from: fromAddress,
       to: toEmail,
       ...(cleanCc.length > 0 ? { cc: cleanCc.join(", ") } : {}),
+      ...(cleanReplyTo && cleanReplyTo.includes("@") ? { replyTo: cleanReplyTo } : {}),
       subject,
       html,
       text,
@@ -499,6 +502,272 @@ async function sendCustomStudentNoticeEmail({
   });
 }
 
+async function sendContactInquiryEmail({
+  name = "",
+  email = "",
+  phone = "",
+  country = "",
+  subject = "",
+  message = "",
+  recipientEmail = "",
+}) {
+  const targetEmail = String(
+    recipientEmail || process.env.CONTACT_EMAIL || CONTACT_EMAIL
+  ).trim();
+  const safeName = escapeHtml(name || "Visitor");
+  const safeEmail = escapeHtml(email);
+  const safePhone = escapeHtml(phone || "Not provided");
+  const safeCountry = escapeHtml(country || "Not provided");
+  const safeSubject = escapeHtml(subject || "General Inquiry");
+  const safeMessageHtml = escapeHtml(message).replace(/\n/g, "<br/>");
+  const submittedAt = new Date().toLocaleString("en-US", {
+    dateStyle: "medium",
+    timeStyle: "short",
+  });
+
+  const html = `
+    <!DOCTYPE html>
+    <html lang="en">
+    <head>
+      <meta charset="utf-8">
+      <title>New Contact Inquiry — ${safeSubject}</title>
+    </head>
+    <body style="font-family:'Segoe UI',Tahoma,Geneva,Verdana,sans-serif;background-color:#E3F2FD;margin:0;padding:20px;color:#072B66;">
+      <div style="max-width:600px;margin:0 auto;background:#ffffff;border-radius:16px;overflow:hidden;border:1px solid #90CAF9;box-shadow:0 8px 24px rgba(13,71,161,0.12);">
+        <div style="background:linear-gradient(135deg,#072B66 0%,#0D47A1 65%,#2196F3 100%);color:#ffffff;padding:26px 24px;text-align:center;">
+          <h1 style="margin:0;font-size:20px;font-weight:800;">${INSTITUTE_NAME_BN} (${INSTITUTE_NAME_EN})</h1>
+          <p style="margin:6px 0 0 0;font-size:12px;color:#E3F2FD;">Website Contact Form Submission</p>
+        </div>
+        <div style="padding:26px 24px;">
+          <p style="font-size:14px;line-height:1.6;color:#334155;margin:0 0 16px 0;">
+            A new message was submitted through the official contact portal. You can reply directly to this email to respond to the sender.
+          </p>
+          <div style="background:#F4F9FF;border:1px solid #90CAF9;border-radius:12px;padding:16px;margin:0 0 18px 0;">
+            <table style="width:100%;border-collapse:collapse;font-size:13px;color:#072B66;">
+              <tr>
+                <td style="padding:6px 0;color:#64748b;width:130px;">Sender Name:</td>
+                <td style="padding:6px 0;font-weight:700;">${safeName}</td>
+              </tr>
+              <tr>
+                <td style="padding:6px 0;color:#64748b;">Sender Email:</td>
+                <td style="padding:6px 0;font-weight:700;"><a href="mailto:${safeEmail}" style="color:#0D47A1;text-decoration:none;">${safeEmail}</a></td>
+              </tr>
+              <tr>
+                <td style="padding:6px 0;color:#64748b;">WhatsApp / Phone:</td>
+                <td style="padding:6px 0;font-weight:600;">${safePhone}</td>
+              </tr>
+              <tr>
+                <td style="padding:6px 0;color:#64748b;">Country:</td>
+                <td style="padding:6px 0;font-weight:600;">${safeCountry}</td>
+              </tr>
+              <tr>
+                <td style="padding:6px 0;color:#64748b;">Subject:</td>
+                <td style="padding:6px 0;font-weight:700;color:#0D47A1;">${safeSubject}</td>
+              </tr>
+              <tr>
+                <td style="padding:6px 0;color:#64748b;">Submitted At:</td>
+                <td style="padding:6px 0;color:#475569;">${escapeHtml(submittedAt)}</td>
+              </tr>
+            </table>
+          </div>
+          <div style="background:#F8FAFC;border-left:4px solid #2196F3;border-radius:0 10px 10px 0;padding:14px 16px;font-size:14px;line-height:1.75;color:#1e293b;">
+            <p style="margin:0 0 6px 0;font-size:12px;font-weight:700;color:#64748b;text-transform:uppercase;">Message</p>
+            <div>${safeMessageHtml}</div>
+          </div>
+        </div>
+        <div style="background:#F8FAFC;padding:16px 24px;text-align:center;border-top:1px solid #e2e8f0;font-size:11px;color:#64748b;">
+          <p style="margin:0 0 4px 0;">&copy; ${new Date().getFullYear()} ${INSTITUTE_NAME_BN} (${INSTITUTE_NAME_EN})</p>
+          <p style="margin:0;">Official Email: ${CONTACT_EMAIL} | WhatsApp: ${CONTACT_WHATSAPP}</p>
+        </div>
+      </div>
+    </body>
+    </html>
+  `;
+
+  return sendRealMail({
+    toEmail: targetEmail,
+    replyTo: email,
+    subject: `[${INSTITUTE_NAME_EN} Contact] ${subject || "New Inquiry"} — ${name || email}`,
+    html,
+    text: `New Contact Inquiry (${INSTITUTE_NAME_EN})\n\nName: ${name}\nEmail: ${email}\nPhone/WhatsApp: ${phone || "Not provided"}\nCountry: ${country || "Not provided"}\nSubject: ${subject}\n\nMessage:\n${message}`,
+    label: "Contact Form Inquiry",
+  });
+}
+
+async function sendStudentWelcomeEmail({
+  toEmail,
+  ccEmails = [],
+  studentName = "Student",
+  studentId = "",
+  courseTitle = "",
+  paymentStatus = "paid",
+}) {
+  const safeName = escapeHtml(studentName || "Student");
+  const safeStudentId = escapeHtml(studentId || "—");
+  const safeCourse = escapeHtml(courseTitle || "Online Course");
+  const loginUrl = `${String(BRANDING.siteUrl || "https://quraneon.com").replace(/\/+$/, "")}/login`;
+  const isUnpaid = String(paymentStatus || "").toLowerCase() === "unpaid";
+
+  const html = `
+    <!DOCTYPE html>
+    <html lang="en">
+    <head>
+      <meta charset="utf-8">
+      <title>Welcome to ${INSTITUTE_NAME_EN} — Enrollment Approved</title>
+    </head>
+    <body style="font-family:'Segoe UI',Tahoma,Geneva,Verdana,sans-serif;background-color:#E3F2FD;margin:0;padding:20px;color:#072B66;">
+      <div style="max-width:600px;margin:0 auto;background:#ffffff;border-radius:18px;overflow:hidden;border:1px solid #90CAF9;box-shadow:0 8px 24px rgba(13,71,161,0.12);">
+        <div style="background:linear-gradient(135deg,#072B66 0%,#0D47A1 65%,#2196F3 100%);color:#ffffff;padding:28px 24px;text-align:center;">
+          <h1 style="margin:0;font-size:21px;font-weight:800;">${INSTITUTE_NAME_BN} (${INSTITUTE_NAME_EN})</h1>
+          <p style="margin:6px 0 0 0;font-size:12px;color:#E3F2FD;">International Islamic Institute • Admission Approved</p>
+        </div>
+        <div style="padding:28px 24px;">
+          <p style="font-size:15px;font-weight:700;margin:0 0 12px 0;">Assalamu Alaikum ${safeName},</p>
+          <p style="font-size:14px;line-height:1.7;color:#334155;margin:0 0 16px 0;">
+            Congratulations! Your course enrollment application at <strong>${INSTITUTE_NAME_EN} (${INSTITUTE_NAME_BN})</strong> has been officially approved, and your Student Portal account is now active.
+          </p>
+          <div style="background:#F4F9FF;border:1px solid #90CAF9;border-radius:14px;padding:18px;margin:18px 0;">
+            <table style="width:100%;border-collapse:collapse;font-size:13px;color:#072B66;">
+              <tr>
+                <td style="padding:6px 0;color:#64748b;">Student Name:</td>
+                <td style="padding:6px 0;font-weight:700;text-align:right;">${safeName}</td>
+              </tr>
+              <tr>
+                <td style="padding:6px 0;color:#64748b;">Student ID:</td>
+                <td style="padding:6px 0;font-weight:800;font-family:monospace;text-align:right;color:#0D47A1;">${safeStudentId}</td>
+              </tr>
+              <tr>
+                <td style="padding:6px 0;color:#64748b;">Enrolled Course:</td>
+                <td style="padding:6px 0;font-weight:700;text-align:right;">${safeCourse}</td>
+              </tr>
+              <tr>
+                <td style="padding:6px 0;color:#64748b;">Login Email:</td>
+                <td style="padding:6px 0;font-weight:700;text-align:right;">${escapeHtml(toEmail)}</td>
+              </tr>
+            </table>
+          </div>
+          <div style="background:#F8FAFC;border-left:4px solid #2196F3;border-radius:0 10px 10px 0;padding:14px 16px;margin:18px 0;font-size:13px;line-height:1.7;color:#334155;">
+            <p style="margin:0 0 6px 0;font-weight:700;color:#0D47A1;">Next Steps:</p>
+            <ol style="margin:0;padding-left:18px;">
+              <li>Sign in to your Student Dashboard using your registered email and password.</li>
+              <li>Check your assigned teacher, One-to-One or batch schedule, and live class notices.</li>
+              ${isUnpaid ? "<li>Coordinate with administration via WhatsApp or email to complete your tuition fee schedule if not yet settled.</li>" : "<li>Keep your dashboard notifications enabled for class links and monthly progress reports.</li>"}
+            </ol>
+          </div>
+          <div style="text-align:center;margin:24px 0 18px 0;">
+            <a href="${loginUrl}" style="display:inline-block;background:linear-gradient(135deg,#0D47A1,#2196F3);color:#ffffff;text-decoration:none;font-weight:700;font-size:14px;padding:12px 28px;border-radius:10px;">
+              Login to Student Portal
+            </a>
+          </div>
+          <p style="font-size:12px;line-height:1.6;color:#64748b;margin:0;">
+            Direct Login URL: <a href="${loginUrl}" style="color:#0D47A1;">${loginUrl}</a><br/>
+            Need assistance? Reply to ${CONTACT_EMAIL} or message us on WhatsApp at ${CONTACT_WHATSAPP}.
+          </p>
+        </div>
+        <div style="background:#F8FAFC;padding:16px 24px;text-align:center;border-top:1px solid #e2e8f0;font-size:11px;color:#64748b;">
+          <p style="margin:0 0 4px 0;">&copy; ${new Date().getFullYear()} ${INSTITUTE_NAME_BN} (${INSTITUTE_NAME_EN}). All rights reserved.</p>
+          <p style="margin:0;">Email: ${CONTACT_EMAIL} | WhatsApp: ${CONTACT_WHATSAPP}</p>
+        </div>
+      </div>
+    </body>
+    </html>
+  `;
+
+  return sendRealMail({
+    toEmail,
+    ccEmails,
+    subject: `[${INSTITUTE_NAME_EN}] Welcome! Your Course Enrollment Is Approved (ID: ${studentId || "Active"})`,
+    html,
+    text: `Assalamu Alaikum ${studentName},\n\nYour enrollment for ${courseTitle} at ${INSTITUTE_NAME_EN} (${INSTITUTE_NAME_BN}) has been approved!\nStudent ID: ${studentId}\nLogin Portal: ${loginUrl}\n\nSign in using your registered email (${toEmail}) and password to view your classes and teacher assignment.\n\nContact: ${CONTACT_EMAIL} | WhatsApp: ${CONTACT_WHATSAPP}`,
+    label: "Student Approval Welcome Email",
+  });
+}
+
+async function sendTeacherWelcomeEmail({
+  toEmail,
+  teacherName = "Instructor",
+  teacherId = "",
+  department = "",
+}) {
+  const safeName = escapeHtml(teacherName || "Instructor");
+  const safeTeacherId = escapeHtml(teacherId || "—");
+  const safeDept = escapeHtml(department || "Academic Faculty");
+  const loginUrl = `${String(BRANDING.siteUrl || "https://quraneon.com").replace(/\/+$/, "")}/login`;
+
+  const html = `
+    <!DOCTYPE html>
+    <html lang="en">
+    <head>
+      <meta charset="utf-8">
+      <title>Welcome to ${INSTITUTE_NAME_EN} Faculty — Application Approved</title>
+    </head>
+    <body style="font-family:'Segoe UI',Tahoma,Geneva,Verdana,sans-serif;background-color:#E3F2FD;margin:0;padding:20px;color:#072B66;">
+      <div style="max-width:600px;margin:0 auto;background:#ffffff;border-radius:18px;overflow:hidden;border:1px solid #90CAF9;box-shadow:0 8px 24px rgba(13,71,161,0.12);">
+        <div style="background:linear-gradient(135deg,#072B66 0%,#0D47A1 65%,#2196F3 100%);color:#ffffff;padding:28px 24px;text-align:center;">
+          <h1 style="margin:0;font-size:21px;font-weight:800;">${INSTITUTE_NAME_BN} (${INSTITUTE_NAME_EN})</h1>
+          <p style="margin:6px 0 0 0;font-size:12px;color:#E3F2FD;">International Islamic Institute • Faculty Onboarding</p>
+        </div>
+        <div style="padding:28px 24px;">
+          <p style="font-size:15px;font-weight:700;margin:0 0 12px 0;">Assalamu Alaikum Ustadh / Ustadhah ${safeName},</p>
+          <p style="font-size:14px;line-height:1.7;color:#334155;margin:0 0 16px 0;">
+            Welcome to the faculty of <strong>${INSTITUTE_NAME_EN} (${INSTITUTE_NAME_BN})</strong>! Your teacher application has been approved by administration, and your Teacher Portal account is now active.
+          </p>
+          <div style="background:#F4F9FF;border:1px solid #90CAF9;border-radius:14px;padding:18px;margin:18px 0;">
+            <table style="width:100%;border-collapse:collapse;font-size:13px;color:#072B66;">
+              <tr>
+                <td style="padding:6px 0;color:#64748b;">Instructor Name:</td>
+                <td style="padding:6px 0;font-weight:700;text-align:right;">${safeName}</td>
+              </tr>
+              <tr>
+                <td style="padding:6px 0;color:#64748b;">Teacher ID:</td>
+                <td style="padding:6px 0;font-weight:800;font-family:monospace;text-align:right;color:#0D47A1;">${safeTeacherId}</td>
+              </tr>
+              <tr>
+                <td style="padding:6px 0;color:#64748b;">Department:</td>
+                <td style="padding:6px 0;font-weight:700;text-align:right;">${safeDept}</td>
+              </tr>
+              <tr>
+                <td style="padding:6px 0;color:#64748b;">Login Email:</td>
+                <td style="padding:6px 0;font-weight:700;text-align:right;">${escapeHtml(toEmail)}</td>
+              </tr>
+            </table>
+          </div>
+          <div style="background:#F8FAFC;border-left:4px solid #2196F3;border-radius:0 10px 10px 0;padding:14px 16px;margin:18px 0;font-size:13px;line-height:1.7;color:#334155;">
+            <p style="margin:0 0 6px 0;font-weight:700;color:#0D47A1;">Getting Started:</p>
+            <ol style="margin:0;padding-left:18px;">
+              <li>Sign in to your Teacher Dashboard using your application email and password.</li>
+              <li>Review your profile settings, payment details, and institutional notices.</li>
+              <li>View your assigned batches and One-to-One students as administration assigns them, and log daily attendance and monthly progress reports.</li>
+            </ol>
+          </div>
+          <div style="text-align:center;margin:24px 0 18px 0;">
+            <a href="${loginUrl}" style="display:inline-block;background:linear-gradient(135deg,#0D47A1,#2196F3);color:#ffffff;text-decoration:none;font-weight:700;font-size:14px;padding:12px 28px;border-radius:10px;">
+              Login to Teacher Portal
+            </a>
+          </div>
+          <p style="font-size:12px;line-height:1.6;color:#64748b;margin:0;">
+            Direct Login URL: <a href="${loginUrl}" style="color:#0D47A1;">${loginUrl}</a><br/>
+            For coordination, contact ${CONTACT_EMAIL} or WhatsApp ${CONTACT_WHATSAPP}.
+          </p>
+        </div>
+        <div style="background:#F8FAFC;padding:16px 24px;text-align:center;border-top:1px solid #e2e8f0;font-size:11px;color:#64748b;">
+          <p style="margin:0 0 4px 0;">&copy; ${new Date().getFullYear()} ${INSTITUTE_NAME_BN} (${INSTITUTE_NAME_EN}). All rights reserved.</p>
+          <p style="margin:0;">Email: ${CONTACT_EMAIL} | WhatsApp: ${CONTACT_WHATSAPP}</p>
+        </div>
+      </div>
+    </body>
+    </html>
+  `;
+
+  return sendRealMail({
+    toEmail,
+    subject: `[${INSTITUTE_NAME_EN}] Welcome to Our Faculty! Teacher Application Approved (ID: ${teacherId || "Active"})`,
+    html,
+    text: `Assalamu Alaikum ${teacherName},\n\nWelcome to ${INSTITUTE_NAME_EN} (${INSTITUTE_NAME_BN})! Your teacher application has been approved.\nTeacher ID: ${teacherId}\nDepartment: ${department}\nLogin Portal: ${loginUrl}\n\nSign in using your email (${toEmail}) and password to access your Teacher Dashboard.\n\nContact: ${CONTACT_EMAIL} | WhatsApp: ${CONTACT_WHATSAPP}`,
+    label: "Teacher Approval Welcome Email",
+  });
+}
+
 module.exports = {
   verifySmtpConnection,
   resolveStudentEmailRecipients,
@@ -510,4 +779,7 @@ module.exports = {
   sendGuardianFeeReminderEmail,
   sendFeeVoucherReceiptEmail,
   sendCustomStudentNoticeEmail,
+  sendContactInquiryEmail,
+  sendStudentWelcomeEmail,
+  sendTeacherWelcomeEmail,
 };

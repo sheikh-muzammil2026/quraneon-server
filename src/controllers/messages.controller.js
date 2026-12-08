@@ -1031,10 +1031,41 @@ async function updateHeartbeat(req, res) {
   }
 }
 
+/**
+ * GET /api/messages/unread-count
+ * Lightweight indexed count of unread direct messages for the topbar/sidebar badge.
+ */
+async function getUnreadMessageCount(req, res) {
+  try {
+    await initMessagingIndexes();
+    const currentUserId = String(req.user?.id || "");
+    if (!currentUserId) {
+      return res.json({ success: true, unreadCount: 0, totalUnread: 0 });
+    }
+    const messagesCollection = getMessagesCollection();
+    const unreadCount = await messagesCollection.countDocuments({
+      recipientId: currentUserId,
+      isRead: false,
+    });
+    return res.json({
+      success: true,
+      unreadCount,
+      totalUnread: unreadCount,
+    });
+  } catch (error) {
+    console.error("Error fetching unread message count:", error);
+    return res.status(500).json({
+      success: false,
+      message: "অপঠিত বার্তার সংখ্যা লোড করতে সমস্যা হয়েছে।",
+    });
+  }
+}
+
 module.exports = {
   initMessagingIndexes,
   hasContactPermission,
   getContacts,
+  getUnreadMessageCount,
   getConversations,
   getOrCreateConversation,
   getConversationMessages,
