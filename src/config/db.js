@@ -90,10 +90,16 @@ async function initCoreIndexes() {
     database.collection("finance_transactions").createIndex({ enrollmentId: 1 }),
     database.collection("notices").createIndex({ createdAt: -1 }),
     database.collection("monthly_reports").createIndex({ studentEmail: 1, month: -1 }),
+    database.collection("monthly_reports").createIndex({ reportSerial: 1 }),
+    database.collection("certificates").createIndex({ serialNumber: 1 }, { unique: true, sparse: true }),
+    database.collection("certificates").createIndex({ issuedAt: -1 }),
+    database.collection("users").createIndex({ idCardSerial: 1 }),
     database.collection("ebooks").createIndex({ createdAt: -1 }),
     database.collection("ebooks").createIndex({ category: 1 }),
     database.collection("audit_logs").createIndex({ timestamp: -1 }),
     database.collection("contact_messages").createIndex({ createdAt: -1 }),
+    database.collection("testimonials").createIndex({ isVisible: 1, displayOrder: 1, createdAt: -1 }),
+    database.collection("sadaqah_accounts").createIndex({ isActive: 1, displayOrder: 1, createdAt: -1 }),
   ];
   await Promise.allSettled(tasks);
 }
@@ -129,5 +135,8 @@ module.exports = {
   getFinanceTransactionsCollection: () => getDB().collection("finance_transactions"),
   getNoticesCollection: () => getDB().collection("notices"),
   getContactMessagesCollection: () => getDB().collection("contact_messages"),
+  getSadaqahAccountsCollection: () => getDB().collection("sadaqah_accounts"),
+  getCertificatesCollection: () => getDB().collection("certificates"),
+  getCountersCollection: () => getDB().collection("counters"),
   getSystemSettingsCollection: () => getDB().collection("system_settings"),
 };

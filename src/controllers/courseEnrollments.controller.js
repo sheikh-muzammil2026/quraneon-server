@@ -17,6 +17,7 @@ const {
   sendStudentWelcomeEmail,
 } = require("../utils/mailer");
 const { getTeacherScopedStudents } = require("../utils/teacherScope");
+const { invalidateAuthUserCache } = require("../middleware/auth.middleware");
 
 const ENROLLMENT_OTP_PURPOSE = "course_enrollment";
 
@@ -388,8 +389,68 @@ async function submitEnrollment(req, res) {
       });
     }
 
+    // Provision or update a pending student user account on application submission
+    // so the applicant exists with status: "pending" and cannot access dashboards before approval.
+    let linkedPendingUserId = cleanUserId || (existingAccount ? String(existingAccount._id) : "");
+    const nowTs = new Date();
+
+    if (!existingAccount && passwordHash) {
+      const pendingStudentUser = {
+        name: cleanName,
+        email,
+        studentEmail: String(studentEmail || email).trim().toLowerCase(),
+        guardianEmail: cleanGuardianEmail,
+        guardianEmailRouting: cleanRouting,
+        password: passwordHash,
+        role: "student",
+        status: "pending",
+        phone: String(whatsapp || phone || "").trim(),
+        whatsapp: String(whatsapp || phone || "").trim(),
+        fatherName: fatherName ? String(fatherName).trim() : "",
+        country: country ? String(country).trim() : "বাংলাদেশ",
+        nationality: nationality ? String(nationality).trim() : "বাংলাদেশী",
+        dateOfBirth: dateOfBirth || "",
+        languagesUnderstood: languagesUnderstood ? String(languagesUnderstood).trim() : "বাংলা",
+        enrolledCourses: [],
+        emailVerified: isEmailVerified,
+        authProvider: "credentials",
+        createdAt: nowTs,
+        updatedAt: nowTs,
+      };
+      const insertedPending = await usersCollection.insertOne(pendingStudentUser);
+      linkedPendingUserId = String(insertedPending.insertedId);
+      invalidateAuthUserCache(email);
+    } else if (
+      existingAccount &&
+      ["pending", "inactive"].includes(String(existingAccount.status || "").toLowerCase())
+    ) {
+      const pendingPatch = {
+        name: cleanName || existingAccount.name,
+        status: "pending",
+        emailVerified: isEmailVerified || Boolean(existingAccount.emailVerified),
+        updatedAt: nowTs,
+      };
+      if (passwordHash) pendingPatch.password = passwordHash;
+      if (whatsapp || phone) {
+        pendingPatch.phone = String(whatsapp || phone).trim();
+        pendingPatch.whatsapp = String(whatsapp || phone).trim();
+      }
+      if (fatherName) pendingPatch.fatherName = String(fatherName).trim();
+      if (country) pendingPatch.country = String(country).trim();
+      if (nationality) pendingPatch.nationality = String(nationality).trim();
+      if (dateOfBirth) pendingPatch.dateOfBirth = dateOfBirth;
+      if (languagesUnderstood) pendingPatch.languagesUnderstood = String(languagesUnderstood).trim();
+      if (cleanGuardianEmail) pendingPatch.guardianEmail = cleanGuardianEmail;
+      if (cleanRouting) pendingPatch.guardianEmailRouting = cleanRouting;
+
+      await usersCollection.updateOne({ _id: existingAccount._id }, { $set: pendingPatch });
+      linkedPendingUserId = String(existingAccount._id);
+      invalidateAuthUserCache(email);
+      invalidateAuthUserCache(linkedPendingUserId);
+    }
+
     const enrollmentDoc = {
-      userId: cleanUserId || (existingAccount ? String(existingAccount._id) : ""),
+      userId: linkedPendingUserId,
       isGuest: !cleanUserId,
       userName: cleanName,
       userEmail: email,
@@ -626,7 +687,7 @@ async function approveEnrollment(req, res) {
       studentId = await generateNextStudentId();
     }
 
-    // 1. Update enrollment document
+    // 1. Update enrollment document (and remove stored passwordHash once activated)
     const numericPaidPreview = Number(enrollment.paidAmount) || 0;
     await enrollmentsCollection.updateOne(query, {
       $set: {
@@ -636,6 +697,7 @@ async function approveEnrollment(req, res) {
         approvedAt: new Date(),
         updatedAt: new Date(),
       },
+      $unset: { passwordHash: "" },
     });
 
     // 2. Grant course access & auto-create / activate student user record
@@ -660,7 +722,11 @@ async function approveEnrollment(req, res) {
         emailVerified: true,
         updatedAt: new Date(),
       };
-      if (!existingUser.password && enrollment.passwordHash) {
+      const existingStatusLower = String(existingUser.status || "").toLowerCase();
+      if (
+        enrollment.passwordHash &&
+        (!existingUser.password || existingStatusLower === "pending" || existingStatusLower === "inactive")
+      ) {
         profilePatch.password = enrollment.passwordHash;
       }
       if (enrollment.phone && !existingUser.phone) profilePatch.phone = enrollment.phone;
@@ -725,6 +791,10 @@ async function approveEnrollment(req, res) {
         $set: { userId: resolvedUserId },
       });
     }
+
+    // Invalidate auth cache so newly activated student can log in immediately
+    invalidateAuthUserCache(userEmail);
+    if (resolvedUserId) invalidateAuthUserCache(resolvedUserId);
 
     // 2b. Auto-record linked income transaction in finance_transactions (idempotent)
     const numericPaid = Number(enrollment.paidAmount) || 0;

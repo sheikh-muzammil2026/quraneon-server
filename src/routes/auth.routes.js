@@ -16,6 +16,8 @@ const {
   sendPasswordResetEmail,
   sendRegisterOtpEmail,
 } = require("../utils/mailer");
+const { isUserOnline, getAttendanceMetricsForUser } = require("../utils/attendanceMetrics");
+const { buildIdCardSerial } = require("../utils/serialGenerator");
 const { ObjectId } = require("mongodb");
 
 /**
@@ -96,11 +98,13 @@ router.post("/login", async (req, res) => {
 
     const userStatus = String(user.status || "active").toLowerCase();
     if (userStatus === "pending") {
+      const isTeacherPending = String(user.role || "").toLowerCase() === "teacher";
       return res.status(403).json({
         success: false,
-        code: "PENDING_APPROVAL",
-        message:
-          "আপনার অ্যাকাউন্টটি বর্তমানে অ্যাডমিনের অনুমোদনের অপেক্ষায় রয়েছে। অনুমোদন সম্পন্ন হলে আপনি লগইন করতে পারবেন।",
+        code: isTeacherPending ? "PENDING_TEACHER_APPROVAL" : "PENDING_APPROVAL",
+        message: isTeacherPending
+          ? "আপনার শিক্ষকতার আবেদন ও অ্যাকাউন্ট বর্তমানে অ্যাডমিনের অনুমোদনের অপেক্ষায় রয়েছে। অনুমোদন সম্পন্ন হলে আপনি এই ইমেইল ও পাসওয়ার্ড দিয়ে লগইন করতে পারবেন।"
+          : "আপনার ভর্তি আবেদন ও অ্যাকাউন্ট বর্তমানে অ্যাডমিনের অনুমোদনের অপেক্ষায় রয়েছে। অনুমোদন সম্পন্ন হলে আপনি এই ইমেইল ও পাসওয়ার্ড দিয়ে লগইন করতে পারবেন।",
       });
     }
     if (userStatus === "suspended" || userStatus === "inactive") {
@@ -207,6 +211,19 @@ router.get("/profile", async (req, res) => {
     if (!user) {
       return res.status(404).json({ success: false, message: "User not found" });
     }
+    const attendanceMetrics = await getAttendanceMetricsForUser(user);
+    const idCardSerial = buildIdCardSerial(user);
+    if (!user.idCardSerial && idCardSerial) {
+      await usersCollection.updateOne({ _id: user._id }, { $set: { idCardSerial } }).catch(() => {});
+    }
+    let courseTitle = "";
+    if (String(user.role || "").toLowerCase() === "student") {
+      const enr = await getCourseEnrollmentsCollection().findOne(
+        { userEmail: String(user.email || "").toLowerCase(), status: { $in: ["approved", "active"] } },
+        { sort: { appliedAt: -1 } }
+      );
+      courseTitle = enr?.courseTitle || "";
+    }
     return res.json({
       success: true,
       user: {
@@ -214,17 +231,26 @@ router.get("/profile", async (req, res) => {
         name: user.name,
         email: user.email,
         role: user.role || "student",
+        status: user.status || "active",
         studentId: user.studentId || null,
         teacherId: user.teacherId || null,
+        idCardSerial,
         image: user.image || null,
         phone: user.phone || "",
         bio: user.bio || "",
         designation: user.designation || "",
+        department: user.department || user.teacherCategory || courseTitle || "",
+        courseTitle,
+        bloodGroup: user.bloodGroup || "",
+        country: user.country || "",
         address: user.address || "",
         gender: user.gender || "",
         guardianEmail: user.guardianEmail || "",
         guardianEmailRouting: user.guardianEmailRouting || "both",
         paymentDetails: user.paymentDetails || null,
+        lastActiveAt: user.lastActiveAt || null,
+        isOnline: isUserOnline(user.lastActiveAt),
+        attendanceMetrics,
         createdAt: user.createdAt,
       },
     });
@@ -243,6 +269,9 @@ router.put("/profile", async (req, res) => {
       phone,
       bio,
       designation,
+      department,
+      bloodGroup,
+      country,
       address,
       gender,
       image,
@@ -259,6 +288,9 @@ router.put("/profile", async (req, res) => {
     if (phone !== undefined) updateFields.phone = String(phone).trim();
     if (bio !== undefined) updateFields.bio = String(bio).trim();
     if (designation !== undefined) updateFields.designation = String(designation).trim();
+    if (department !== undefined) updateFields.department = String(department).trim();
+    if (bloodGroup !== undefined) updateFields.bloodGroup = String(bloodGroup).trim().toUpperCase().slice(0, 6);
+    if (country !== undefined) updateFields.country = String(country).trim();
     if (address !== undefined) updateFields.address = String(address).trim();
     if (gender !== undefined) updateFields.gender = String(gender).trim();
     if (image !== undefined) updateFields.image = image ? String(image).trim() : null;
@@ -306,6 +338,10 @@ router.put("/profile", async (req, res) => {
         phone: updated.phone || "",
         bio: updated.bio || "",
         designation: updated.designation || "",
+        department: updated.department || updated.teacherCategory || "",
+        bloodGroup: updated.bloodGroup || "",
+        country: updated.country || "",
+        idCardSerial: buildIdCardSerial(updated),
         address: updated.address || "",
         gender: updated.gender || "",
         guardianEmail: updated.guardianEmail || "",
@@ -587,6 +623,23 @@ router.post("/sync-session", async (req, res) => {
       const insertRes = await usersCol.insertOne(newUser);
       user = { ...newUser, _id: insertRes.insertedId };
     } else {
+      const existingStatus = String(user.status || "active").toLowerCase();
+      if (existingStatus === "pending") {
+        return res.status(403).json({
+          success: false,
+          code: "PENDING_APPROVAL",
+          message:
+            "আপনার অ্যাকাউন্টটি বর্তমানে অ্যাডমিনের অনুমোদনের অপেক্ষায় রয়েছে। অনুমোদন সম্পন্ন হলে আপনি লগইন করতে পারবেন।",
+        });
+      }
+      if (existingStatus === "suspended" || existingStatus === "inactive") {
+        return res.status(403).json({
+          success: false,
+          code: "ACCOUNT_INACTIVE",
+          message:
+            "আপনার অ্যাকাউন্টটি বর্তমানে নিষ্ক্রিয় বা স্থগিত রয়েছে। অনুগ্রহ করে প্রশাসনের সাথে যোগাযোগ করুন।",
+        });
+      }
       const patch = { emailVerified: true, updatedAt: new Date() };
       if (image && !user.image) patch.image = image;
       await usersCol.updateOne({ _id: user._id }, { $set: patch });

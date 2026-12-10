@@ -1,16 +1,49 @@
 const { ObjectId } = require("mongodb");
 const { getMonthlyReportsCollection } = require("../config/db");
 const { BRANDING } = require("../config/branding");
+const { generateReportSerial } = require("../utils/serialGenerator");
 
 const DEFAULT_INSTITUTION_NAME = BRANDING.nameBn;
 const DEFAULT_TEACHER_NAME = "শায়েখ তারেক জামিল (হাফি)";
 
+function sanitizeLessonLogs(rawLogs) {
+  if (!Array.isArray(rawLogs)) return [];
+  return rawLogs
+    .map((item) => {
+      if (!item || typeof item !== "object") return null;
+      const date = String(item.date || "").trim();
+      const lessonTopic = String(item.lessonTopic || item.topic || "").trim();
+      const surahName = String(item.surahName || item.surah || "").trim();
+      const hifzPageFrom = String(item.hifzPageFrom || item.pageFrom || "").trim();
+      const hifzPageTo = String(item.hifzPageTo || item.pageTo || "").trim();
+      const ayahFrom = String(item.ayahFrom || "").trim();
+      const ayahTo = String(item.ayahTo || "").trim();
+      const durationMinutes = Number(item.durationMinutes ?? item.duration ?? 0) || 0;
+      const notes = String(item.notes || "").trim();
+      if (!date && !lessonTopic && !surahName && !hifzPageFrom && !ayahFrom) return null;
+      return {
+        date,
+        lessonTopic,
+        durationMinutes: Math.max(0, durationMinutes),
+        surahName,
+        hifzPageFrom,
+        hifzPageTo,
+        ayahFrom,
+        ayahTo,
+        notes,
+      };
+    })
+    .filter(Boolean);
+}
+
 async function getMonthlyReports(req, res) {
   try {
-    const { studentEmail, studentId } = req.query || {};
+    const { studentEmail, studentId, teacherEmail, month } = req.query || {};
     const query = {};
     if (studentEmail) query.studentEmail = String(studentEmail).toLowerCase().trim();
     if (studentId) query.studentId = String(studentId).trim();
+    if (teacherEmail) query.teacherEmail = String(teacherEmail).toLowerCase().trim();
+    if (month) query.month = String(month).trim();
 
     const collection = getMonthlyReportsCollection();
     const reports = await collection.find(query).sort({ issuedAt: -1, createdAt: -1 }).toArray();
@@ -39,7 +72,11 @@ async function getMonthlyReportById(req, res) {
       return res.status(400).json({ success: false, message: "রিপোর্ট আইডি আবশ্যক।" });
     }
 
-    const filter = ObjectId.isValid(id) ? { _id: new ObjectId(id) } : { _id: id };
+    const cleanId = String(id).trim();
+    const exactCi = new RegExp(`^${cleanId.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`, "i");
+    const filter = ObjectId.isValid(cleanId)
+      ? { $or: [{ _id: new ObjectId(cleanId) }, { reportSerial: exactCi }] }
+      : { $or: [{ reportSerial: exactCi }, { _id: cleanId }] };
     const collection = getMonthlyReportsCollection();
     const report = await collection.findOne(filter);
 
@@ -80,6 +117,13 @@ async function createMonthlyReport(req, res) {
       overallGrade,
       teacherRemarks,
       teacherName,
+      teacherEmail,
+      guardianEmail,
+      lessonLogs,
+      currentSurah,
+      currentHifzPage,
+      currentAyah,
+      totalStudyMinutes,
     } = req.body || {};
 
     if (!studentEmail || !courseTitle) {
@@ -89,14 +133,24 @@ async function createMonthlyReport(req, res) {
       });
     }
 
+    const sanitizedLogs = sanitizeLessonLogs(lessonLogs);
+    const computedStudyMinutes =
+      sanitizedLogs.length > 0
+        ? sanitizedLogs.reduce((sum, l) => sum + (Number(l.durationMinutes) || 0), 0)
+        : Number(totalStudyMinutes) || 0;
+    const latestLog = sanitizedLogs[sanitizedLogs.length - 1] || null;
+    const reportSerial = await generateReportSerial();
+
     const reportDoc = {
+      reportSerial,
       studentId: studentId || "0401",
       studentName: studentName || "শিক্ষার্থী",
       studentEmail: String(studentEmail).toLowerCase().trim(),
+      guardianEmail: String(guardianEmail || "").toLowerCase().trim(),
       month: month || "চলতি মাস",
       courseTitle: String(courseTitle).trim(),
-      totalClasses: Number(totalClasses) || 12,
-      attendedClasses: Number(attendedClasses) || 11,
+      totalClasses: Number(totalClasses) || Math.max(sanitizedLogs.length, 12),
+      attendedClasses: Number(attendedClasses) || Math.max(sanitizedLogs.length, 11),
       attendanceRate: attendanceRate || "90%",
       punctualityStatus: "সন্তোষজনক",
       tajweedAccuracy: tajweedAccuracy || "উন্নত",
@@ -105,6 +159,16 @@ async function createMonthlyReport(req, res) {
       overallGrade: overallGrade || "A",
       teacherRemarks: teacherRemarks || "সন্তোষজনক অগ্রগতি।",
       teacherName: teacherName || req.user?.name || DEFAULT_TEACHER_NAME,
+      teacherEmail: String(teacherEmail || req.user?.email || "").toLowerCase().trim(),
+      lessonLogs: sanitizedLogs,
+      totalStudyMinutes: computedStudyMinutes,
+      currentSurah: String(currentSurah || latestLog?.surahName || "").trim(),
+      currentHifzPage: String(
+        currentHifzPage || latestLog?.hifzPageTo || latestLog?.hifzPageFrom || ""
+      ).trim(),
+      currentAyah: String(
+        currentAyah || latestLog?.ayahTo || latestLog?.ayahFrom || ""
+      ).trim(),
       verifiedBy: "পরীক্ষা ও পাঠদান মনিটরিং সেল",
       institutionName: DEFAULT_INSTITUTION_NAME,
       verificationSeal: true,
@@ -119,6 +183,7 @@ async function createMonthlyReport(req, res) {
       success: true,
       message: "অভিভাবক মাসিক অগ্রগতি পত্র সফলভাবে জারি করা হয়েছে!",
       reportId: String(result.insertedId),
+      reportSerial,
       report: { ...reportDoc, _id: String(result.insertedId) },
     });
   } catch (error) {

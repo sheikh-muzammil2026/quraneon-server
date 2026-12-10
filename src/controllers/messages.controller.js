@@ -6,6 +6,27 @@ const {
   getContactPermissionsCollection,
 } = require("../config/db");
 
+const TYPING_TTL_MS = 6000;
+
+function extractActiveTypers(conv, excludeUserId) {
+  const statusMap = conv?.typingStatus;
+  if (!statusMap || typeof statusMap !== "object") return [];
+  const now = Date.now();
+  const excludeStr = String(excludeUserId || "");
+  const active = [];
+  for (const [uid, info] of Object.entries(statusMap)) {
+    if (!info || String(uid) === excludeStr) continue;
+    const exp = info.expiresAt ? new Date(info.expiresAt).getTime() : 0;
+    if (exp > now) {
+      active.push({
+        userId: String(uid),
+        name: info.name || "ব্যবহারকারী",
+      });
+    }
+  }
+  return active;
+}
+
 let indexesInitialized = false;
 
 /**
@@ -73,7 +94,7 @@ async function getContacts(req, res) {
     if (currentUserRole === "super_admin") {
       const query = {
         _id: { $ne: ObjectId.isValid(currentUserId) ? new ObjectId(currentUserId) : currentUserId },
-        status: { $nin: ["inactive", "suspended"] },
+        status: { $nin: ["inactive", "suspended", "pending"] },
       };
 
       if (role && role !== "all") {
@@ -142,7 +163,7 @@ async function getContacts(req, res) {
 
     const query = {
       $or: [{ _id: { $in: objectIds } }, { id: { $in: stringIds } }],
-      status: { $nin: ["inactive", "suspended"] },
+      status: { $nin: ["inactive", "suspended", "pending"] },
     };
 
     if (role && role !== "all") {
@@ -256,6 +277,7 @@ async function getConversations(req, res) {
       const otherUserIdStr = String(otherParticipant.userId || "");
       const otherLastActive = userActivityMap[otherUserIdStr] || otherParticipant.lastActiveAt || null;
       const isOnline = Boolean(otherLastActive && (Date.now() - new Date(otherLastActive).getTime() < 90000));
+      const typingUsers = extractActiveTypers(c, currentUserId);
 
       return {
         id: c._id.toString(),
@@ -267,6 +289,8 @@ async function getConversations(req, res) {
           lastActiveAt: otherLastActive,
           isOnline,
         },
+        typingUsers,
+        isRecipientTyping: typingUsers.length > 0,
         lastMessage: c.lastMessage || null,
         unreadCount: unread,
         updatedAt: c.updatedAt || c.createdAt,
@@ -518,14 +542,39 @@ async function getConversationMessages(req, res) {
       (p) => String(p.userId) !== String(currentUserId)
     );
 
+    let recipientWithPresence = otherParticipant || null;
+    if (otherParticipant?.userId) {
+      const otherUid = String(otherParticipant.userId);
+      const otherUser = await getUsersCollection()
+        .findOne(
+          { _id: ObjectId.isValid(otherUid) ? new ObjectId(otherUid) : otherUid },
+          { projection: { lastActiveAt: 1 } }
+        )
+        .catch(() => null);
+      const otherLastActive = otherUser?.lastActiveAt || otherParticipant.lastActiveAt || null;
+      recipientWithPresence = {
+        ...otherParticipant,
+        lastActiveAt: otherLastActive,
+        isOnline: Boolean(
+          otherLastActive && Date.now() - new Date(otherLastActive).getTime() < 90000
+        ),
+      };
+    }
+
+    const typingUsers = extractActiveTypers(conv, currentUserId);
+
     return res.json({
       success: true,
       messages: formattedMessages,
+      typingUsers,
+      isRecipientTyping: typingUsers.length > 0,
       conversation: {
         id: conv._id.toString(),
         type: conv.type,
         participantIds: conv.participantIds,
-        recipient: otherParticipant || null,
+        recipient: recipientWithPresence,
+        typingUsers,
+        isRecipientTyping: typingUsers.length > 0,
       },
     });
   } catch (error) {
@@ -618,6 +667,14 @@ async function sendMessage(req, res) {
     };
 
     const insertRes = await messagesCollection.insertOne(newMessage);
+
+    // Clear sender's typing indicator immediately on message send
+    await conversationsCollection
+      .updateOne(
+        { _id: conv._id },
+        { $unset: { [`typingStatus.${currentUserId}`]: "" } }
+      )
+      .catch(() => {});
     newMessage._id = insertRes.insertedId;
 
     // Update conversation metadata
@@ -1015,6 +1072,70 @@ async function toggleMessageReaction(req, res) {
 }
 
 /**
+ * POST /api/messages/:conversationId/typing
+ * Updates ephemeral typing status for the caller in a conversation (auto-expires in 6s).
+ */
+async function updateTypingStatus(req, res) {
+  try {
+    const currentUserId = String(req.user.id || "");
+    const { conversationId } = req.params;
+    const isTyping = Boolean(req.body?.isTyping);
+
+    if (!conversationId) {
+      return res.status(400).json({ success: false, message: "কথোপকথন আইডি আবশ্যক।" });
+    }
+
+    const conversationsCollection = getConversationsCollection();
+    const convQuery = ObjectId.isValid(conversationId)
+      ? { _id: new ObjectId(conversationId) }
+      : { id: conversationId };
+
+    const conv = await conversationsCollection.findOne(convQuery, {
+      projection: { _id: 1, participantIds: 1 },
+    });
+    if (!conv) {
+      return res.status(404).json({ success: false, message: "কথোপকথন খুঁজে পাওয়া যায়নি।" });
+    }
+    if (!Array.isArray(conv.participantIds) || !conv.participantIds.includes(currentUserId)) {
+      return res.status(403).json({ success: false, message: "অনুমতি নেই।" });
+    }
+
+    if (isTyping) {
+      const expiresAt = new Date(Date.now() + TYPING_TTL_MS);
+      await conversationsCollection.updateOne(
+        { _id: conv._id },
+        {
+          $set: {
+            [`typingStatus.${currentUserId}`]: {
+              userId: currentUserId,
+              name: req.user.name || "ব্যবহারকারী",
+              expiresAt,
+            },
+          },
+        }
+      );
+      // Keep presence fresh while actively typing
+      getUsersCollection()
+        .updateOne(
+          { _id: ObjectId.isValid(currentUserId) ? new ObjectId(currentUserId) : currentUserId },
+          { $set: { lastActiveAt: new Date() } }
+        )
+        .catch(() => {});
+    } else {
+      await conversationsCollection.updateOne(
+        { _id: conv._id },
+        { $unset: { [`typingStatus.${currentUserId}`]: "" } }
+      );
+    }
+
+    return res.json({ success: true, isTyping });
+  } catch (error) {
+    console.error("POST /api/messages/:conversationId/typing error:", error);
+    return res.status(500).json({ success: false });
+  }
+}
+
+/**
  * POST /api/messages/heartbeat
  * Updates user's lastActiveAt timestamp for online presence tracking.
  */
@@ -1076,4 +1197,5 @@ module.exports = {
   grantContactPermission,
   revokeContactPermission,
   updateHeartbeat,
+  updateTypingStatus,
 };

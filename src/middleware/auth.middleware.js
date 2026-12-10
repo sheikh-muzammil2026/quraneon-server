@@ -119,11 +119,28 @@ async function authenticate(req, res, next) {
       });
     }
 
-    // Check account status if suspended
-    if (user.status === "suspended") {
+    // Check account status before allowing access to protected routes
+    const userStatus = String(user.status || "active").toLowerCase();
+    if (userStatus === "pending") {
       return res.status(403).json({
         success: false,
+        code: "PENDING_APPROVAL",
+        message:
+          "আপনার অ্যাকাউন্টটি বর্তমানে অ্যাডমিনের অনুমোদনের অপেক্ষায় রয়েছে। অনুমোদন সম্পন্ন হলে আপনি ড্যাশবোর্ডে প্রবেশ করতে পারবেন।",
+      });
+    }
+    if (userStatus === "suspended") {
+      return res.status(403).json({
+        success: false,
+        code: "ACCOUNT_SUSPENDED",
         message: "আপনার অ্যাকাউন্টটি স্থগিত (suspended) রয়েছে। কর্তৃপক্ষের সাথে যোগাযোগ করুন।",
+      });
+    }
+    if (userStatus === "inactive") {
+      return res.status(403).json({
+        success: false,
+        code: "ACCOUNT_INACTIVE",
+        message: "আপনার অ্যাকাউন্টটি বর্তমানে নিষ্ক্রিয় রয়েছে। কর্তৃপক্ষের সাথে যোগাযোগ করুন।",
       });
     }
 

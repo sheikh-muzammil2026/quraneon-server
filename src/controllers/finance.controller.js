@@ -4,6 +4,8 @@ const {
   getUsersCollection,
   getCourseEnrollmentsCollection,
   getNoticesCollection,
+  getTeacherAttendanceCollection,
+  getAttendanceCollection,
 } = require("../config/db");
 const { BRANDING } = require("../config/branding");
 const {
@@ -126,16 +128,16 @@ async function deleteCategory(req, res) {
   }
 }
 
-// Teacher Auto-Lookup for Admin Expense Voucher (GET /api/finance/lookup-teacher?q=...)
+// Teacher & Admin Auto-Lookup for Admin Expense Voucher (GET /api/finance/lookup-teacher?q=...)
 async function lookupTeacher(req, res) {
   try {
     const q = String(req.query?.q || "").trim();
     const usersCol = getUsersCollection();
 
-    const includeAdmins = String(req.query?.includeAdmins || "").toLowerCase() === "true";
-    const query = includeAdmins
-      ? { role: { $in: ["teacher", "admin", "super_admin"] } }
-      : { role: { $in: ["teacher", "admin"] } };
+    const query = {
+      role: { $in: ["teacher", "admin", "super_admin"] },
+      status: { $nin: ["pending"] },
+    };
     if (q) {
       const rx = { $regex: escapeRegex(q), $options: "i" };
       query.$or = [
@@ -155,12 +157,16 @@ async function lookupTeacher(req, res) {
           phone: 1,
           department: 1,
           designation: 1,
+          teacherCategory: 1,
+          hourlyRate: 1,
+          rateCurrency: 1,
+          paymentDetails: 1,
           role: 1,
           status: 1,
         },
       })
       .sort({ teacherId: 1, name: 1 })
-      .limit(20)
+      .limit(25)
       .toArray();
 
     return res.json({
@@ -176,6 +182,10 @@ async function lookupTeacher(req, res) {
         phone: t.phone || "",
         department: t.department || "",
         designation: t.designation || "",
+        teacherCategory: t.teacherCategory || t.department || "",
+        hourlyRate: Number(t.hourlyRate) || 0,
+        rateCurrency: t.rateCurrency || "BDT",
+        paymentDetails: t.paymentDetails || null,
         status: t.status || "active",
       })),
     });
@@ -336,6 +346,23 @@ async function createTransaction(req, res) {
       recipientDesignation: resolvedDesignation,
       salaryMonth: String(salaryMonth || "").trim(),
       courseTitle: String(courseTitle || "").trim(),
+      payoutDetails:
+        req.body?.payoutDetails && typeof req.body.payoutDetails === "object"
+          ? {
+              bankName: String(req.body.payoutDetails.bankName || "").trim(),
+              branchName: String(req.body.payoutDetails.branchName || "").trim(),
+              accountHolderName: String(req.body.payoutDetails.accountHolderName || "").trim(),
+              accountNumber: String(req.body.payoutDetails.accountNumber || "").trim(),
+              routingNumber: String(req.body.payoutDetails.routingNumber || "").trim(),
+              mfsProvider: String(req.body.payoutDetails.mfsProvider || "").trim(),
+              mfsNumber: String(req.body.payoutDetails.mfsNumber || "").trim(),
+              otherGateway: String(req.body.payoutDetails.otherGateway || "").trim(),
+            }
+          : null,
+      hoursWorked: Number.isFinite(Number(req.body?.hoursWorked)) ? Number(req.body.hoursWorked) : null,
+      hourlyRate: Number.isFinite(Number(req.body?.hourlyRate)) ? Number(req.body.hourlyRate) : null,
+      teacherConfirmed: false,
+      teacherConfirmedAt: null,
       createdBy: req.user?.name || req.user?.email || "অ্যাকাউন্ট্যান্ট",
       createdAt: new Date(),
       updatedAt: new Date(),
@@ -635,6 +662,71 @@ async function getMyFinanceHistory(req, res) {
       else if (tx.type === "expense") totalExpense += amt;
     }
 
+    let payrollSummary = null;
+    if (resolvedRole === "teacher" && userDoc) {
+      const currentMonth = getCurrentMonthKey();
+      const monthRegex = new RegExp(`^${escapeRegex(currentMonth)}`);
+      const teacherMatchOr = [];
+      if (resolvedEmail) teacherMatchOr.push({ teacherEmail: resolvedEmail });
+      if (teacherId) teacherMatchOr.push({ teacherId });
+      if (resolvedId) teacherMatchOr.push({ teacherId: resolvedId });
+
+      const [monthAttLogs, monthClassDocs] = await Promise.all([
+        teacherMatchOr.length > 0
+          ? getTeacherAttendanceCollection()
+              .find({ date: monthRegex, $or: teacherMatchOr })
+              .toArray()
+              .catch(() => [])
+          : Promise.resolve([]),
+        teacherMatchOr.length > 0
+          ? getAttendanceCollection()
+              .find({ date: monthRegex, $or: teacherMatchOr })
+              .toArray()
+              .catch(() => [])
+          : Promise.resolve([]),
+      ]);
+
+      let completedHours = 0;
+      if (monthAttLogs.length > 0) {
+        for (const rec of monthAttLogs) {
+          const st = String(rec.status || "present").toLowerCase();
+          if (st === "absent") continue;
+          const hrs = Number(rec.hoursWorked ?? rec.durationHours ?? 0);
+          if (hrs > 0) completedHours += hrs;
+          else if (Number(rec.classDurationMinutes) > 0) {
+            completedHours += Number(rec.classDurationMinutes) / 60;
+          } else {
+            completedHours += 1;
+          }
+        }
+      } else {
+        completedHours = monthClassDocs.length;
+      }
+
+      completedHours = Math.round(completedHours * 100) / 100;
+      const hourlyRate = Number(userDoc.hourlyRate) || 0;
+      const rateCurrency = userDoc.rateCurrency || "BDT";
+      const payableAmount = Math.round(completedHours * hourlyRate * 100) / 100;
+      const paidThisMonth = transactions
+        .filter(
+          (tx) =>
+            tx.type === "expense" &&
+            (tx.salaryMonth === currentMonth || String(tx.date || "").startsWith(currentMonth))
+        )
+        .reduce((sum, tx) => sum + (Number(tx.amount) || 0), 0);
+
+      payrollSummary = {
+        month: currentMonth,
+        teacherCategory: userDoc.teacherCategory || userDoc.department || "",
+        hourlyRate,
+        rateCurrency,
+        completedHours,
+        payableAmount,
+        paidAmount: paidThisMonth,
+        dueAmount: Math.max(0, Math.round((payableAmount - paidThisMonth) * 100) / 100),
+      };
+    }
+
     return res.json({
       success: true,
       role: resolvedRole,
@@ -647,8 +739,13 @@ async function getMyFinanceHistory(req, res) {
             teacherId: teacherId || null,
             studentId: studentId || null,
             department: userDoc.department || "",
+            teacherCategory: userDoc.teacherCategory || userDoc.department || "",
+            hourlyRate: Number(userDoc.hourlyRate) || 0,
+            rateCurrency: userDoc.rateCurrency || "BDT",
+            paymentDetails: userDoc.paymentDetails || null,
           }
         : null,
+      payrollSummary,
       summary: {
         totalIncome,
         totalExpense,
@@ -1351,18 +1448,485 @@ async function deleteTransaction(req, res) {
   }
 }
 
+// Student Auto-Lookup with Fee History, Paid & Due Balance (GET /api/finance/lookup-student?q=...&month=YYYY-MM)
+async function lookupStudent(req, res) {
+  try {
+    const q = String(req.query?.q || "").trim();
+    const rawMonth = String(req.query?.month || "").trim();
+    const month = /^\d{4}-\d{2}$/.test(rawMonth) ? rawMonth : getCurrentMonthKey();
+
+    const usersCol = getUsersCollection();
+    const enrollmentsCol = getCourseEnrollmentsCollection();
+    const txCol = getTransactionsCollection();
+
+    const query = {
+      role: "student",
+      status: { $nin: ["pending", "inactive", "suspended"] },
+    };
+    if (q) {
+      const rx = { $regex: escapeRegex(q), $options: "i" };
+      query.$or = [
+        { name: rx },
+        { studentId: rx },
+        { email: rx },
+        { phone: rx },
+        { guardianEmail: rx },
+      ];
+    }
+
+    const students = await usersCol
+      .find(query, { projection: { password: 0, passwordHash: 0 } })
+      .sort({ studentId: 1, name: 1 })
+      .limit(20)
+      .toArray();
+
+    const emails = students.map((s) => String(s.email || "").toLowerCase().trim()).filter(Boolean);
+    const sids = students.map((s) => String(s.studentId || "").trim()).filter(Boolean);
+    const uids = students.map((s) => String(s._id));
+
+    const [enrollments, incomeTxs] = await Promise.all([
+      emails.length > 0
+        ? enrollmentsCol
+            .find({ status: "approved", userEmail: { $in: emails } }, { projection: { passwordHash: 0 } })
+            .sort({ approvedAt: -1 })
+            .toArray()
+            .catch(() => [])
+        : Promise.resolve([]),
+      students.length > 0
+        ? txCol
+            .find({
+              type: "income",
+              $or: [
+                { recipientEmail: { $in: emails } },
+                { studentId: { $in: sids } },
+                { recipientUserId: { $in: uids } },
+              ],
+            })
+            .sort({ date: -1, createdAt: -1 })
+            .toArray()
+            .catch(() => [])
+        : Promise.resolve([]),
+    ]);
+
+    const result = students.map((st) => {
+      const uid = String(st._id);
+      const email = String(st.email || "").toLowerCase().trim();
+      const sid = String(st.studentId || "").trim();
+
+      const matchedEnr = enrollments.find(
+        (e) => String(e.userEmail || "").toLowerCase().trim() === email
+      );
+      const expectedFee = Number(st.monthlyFee) > 0
+        ? Number(st.monthlyFee)
+        : parseNumericFee(matchedEnr?.fee || matchedEnr?.paidAmount, 2000);
+      const currency = String(matchedEnr?.currency || st.currency || "BDT").toUpperCase();
+      const courseTitle =
+        matchedEnr?.courseTitle ||
+        (Array.isArray(st.enrolledCourses) && st.enrolledCourses[0]?.courseTitle) ||
+        "নির্ধারিত কোর্স";
+
+      const stTxs = incomeTxs.filter(
+        (tx) =>
+          (email && String(tx.recipientEmail || "").toLowerCase().trim() === email) ||
+          (sid && String(tx.studentId || "").trim() === sid) ||
+          String(tx.recipientUserId || "") === uid
+      );
+
+      const paidThisMonth = stTxs
+        .filter(
+          (tx) =>
+            tx.salaryMonth === month || String(tx.date || "").startsWith(month)
+        )
+        .reduce((sum, tx) => sum + (Number(tx.amount) || 0), 0);
+
+      const totalPaidAllTime = stTxs.reduce((sum, tx) => sum + (Number(tx.amount) || 0), 0);
+      const dueAmount = Math.max(0, expectedFee - paidThisMonth);
+
+      return {
+        _id: uid,
+        id: uid,
+        studentId: sid,
+        name: st.name || email,
+        email,
+        guardianEmail: st.guardianEmail || matchedEnr?.guardianEmail || "",
+        phone: st.whatsapp || st.phone || "",
+        courseTitle,
+        expectedFee,
+        paidAmount: paidThisMonth,
+        dueAmount,
+        totalPaidAllTime,
+        currency,
+        month,
+        status: dueAmount <= 0 && paidThisMonth > 0 ? "paid" : "unpaid",
+        recentHistory: stTxs.slice(0, 6).map((tx) => ({
+          _id: String(tx._id),
+          voucherNo: tx.voucherNo || "",
+          amount: Number(tx.amount) || 0,
+          currency: tx.currency || currency,
+          date: tx.date || "",
+          salaryMonth: tx.salaryMonth || "",
+          categoryName: tx.categoryName || "",
+          paymentMethod: tx.paymentMethod || "",
+        })),
+      };
+    });
+
+    return res.json({ success: true, month, count: result.length, students: result });
+  } catch (err) {
+    console.error("lookupStudent error:", err);
+    return res.status(500).json({ success: false, students: [], message: "শিক্ষার্থী খুঁজতে সমস্যা হয়েছে।" });
+  }
+}
+
+// Monthly Hourly Teacher Payroll Calculation (GET /api/finance/teacher-payroll?month=YYYY-MM)
+async function getTeacherPayroll(req, res) {
+  try {
+    const rawMonth = String(req.query?.month || "").trim();
+    const month = /^\d{4}-\d{2}$/.test(rawMonth) ? rawMonth : getCurrentMonthKey();
+    const monthRegex = new RegExp(`^${escapeRegex(month)}`);
+
+    const [teachers, monthTeacherAtt, monthClassAtt, monthSalaryTxs] = await Promise.all([
+      getUsersCollection()
+        .find(
+          { role: "teacher", status: { $nin: ["pending"] } },
+          { projection: { password: 0, passwordHash: 0 } }
+        )
+        .sort({ teacherId: 1, name: 1 })
+        .toArray(),
+      getTeacherAttendanceCollection()
+        .find({ date: monthRegex })
+        .toArray()
+        .catch(() => []),
+      getAttendanceCollection()
+        .find({ date: monthRegex })
+        .toArray()
+        .catch(() => []),
+      getTransactionsCollection()
+        .find({
+          type: "expense",
+          $or: [{ salaryMonth: month }, { date: monthRegex }],
+        })
+        .sort({ date: -1, createdAt: -1 })
+        .toArray()
+        .catch(() => []),
+    ]);
+
+    const rows = teachers.map((t) => {
+      const uid = String(t._id);
+      const email = String(t.email || "").toLowerCase().trim();
+      const tid = String(t.teacherId || "").trim();
+
+      const tAtt = monthTeacherAtt.filter(
+        (rec) =>
+          (email && String(rec.teacherEmail || "").toLowerCase().trim() === email) ||
+          (tid && String(rec.teacherId || "").trim() === tid) ||
+          String(rec.teacherId || "").trim() === uid
+      );
+
+      let completedHours = 0;
+      let sessionsCount = 0;
+
+      if (tAtt.length > 0) {
+        for (const rec of tAtt) {
+          const st = String(rec.status || "present").toLowerCase();
+          if (st === "absent") continue;
+          sessionsCount += 1;
+          const hrs = Number(rec.hoursWorked ?? rec.durationHours ?? 0);
+          if (hrs > 0) completedHours += hrs;
+          else if (Number(rec.classDurationMinutes) > 0) {
+            completedHours += Number(rec.classDurationMinutes) / 60;
+          } else {
+            completedHours += 1;
+          }
+        }
+      } else {
+        const classDocs = monthClassAtt.filter(
+          (doc) =>
+            (tid && String(doc.teacherId || "").trim() === tid) ||
+            String(doc.teacherId || "").trim() === uid
+        );
+        sessionsCount = classDocs.length;
+        completedHours = classDocs.length;
+      }
+
+      completedHours = Math.round(completedHours * 100) / 100;
+      const hourlyRate = Number(t.hourlyRate) || 0;
+      const rateCurrency = t.rateCurrency || "BDT";
+      const payableAmount = Math.round(completedHours * hourlyRate * 100) / 100;
+
+      const tPayouts = monthSalaryTxs.filter(
+        (tx) =>
+          (uid && String(tx.recipientUserId || "") === uid) ||
+          (email && String(tx.recipientEmail || "").toLowerCase().trim() === email) ||
+          (tid && String(tx.teacherId || "").trim() === tid)
+      );
+
+      const paidAmount = tPayouts.reduce((sum, tx) => sum + (Number(tx.amount) || 0), 0);
+      const dueAmount = Math.max(0, Math.round((payableAmount - paidAmount) * 100) / 100);
+      const latestPayout = tPayouts[0] || null;
+      const teacherConfirmed = tPayouts.some((tx) => tx.teacherConfirmed === true);
+      const teacherConfirmedAt =
+        tPayouts.find((tx) => tx.teacherConfirmed === true)?.teacherConfirmedAt || null;
+
+      return {
+        teacherUserId: uid,
+        teacherId: tid,
+        name: t.name || email,
+        email,
+        phone: t.phone || "",
+        department: t.department || "",
+        designation: t.designation || "",
+        teacherCategory: t.teacherCategory || t.department || "General",
+        hourlyRate,
+        rateCurrency,
+        sessionsCount,
+        completedHours,
+        payableAmount,
+        paidAmount,
+        dueAmount,
+        status: paidAmount > 0 && dueAmount <= 0 ? "paid" : paidAmount > 0 ? "partial" : "unpaid",
+        teacherConfirmed,
+        teacherConfirmedAt,
+        paymentDetails: t.paymentDetails || null,
+        latestPayout: latestPayout
+          ? {
+              _id: String(latestPayout._id),
+              voucherNo: latestPayout.voucherNo || "",
+              amount: Number(latestPayout.amount) || 0,
+              date: latestPayout.date || "",
+              paymentMethod: latestPayout.paymentMethod || "",
+              teacherConfirmed: Boolean(latestPayout.teacherConfirmed),
+              teacherConfirmedAt: latestPayout.teacherConfirmedAt || null,
+            }
+          : null,
+        payouts: tPayouts.map((tx) => ({
+          ...tx,
+          _id: String(tx._id),
+        })),
+      };
+    });
+
+    const summary = {
+      totalTeachers: rows.length,
+      totalHours: Math.round(rows.reduce((s, r) => s + r.completedHours, 0) * 100) / 100,
+      totalPayable: Math.round(rows.reduce((s, r) => s + r.payableAmount, 0) * 100) / 100,
+      totalPaid: Math.round(rows.reduce((s, r) => s + r.paidAmount, 0) * 100) / 100,
+      totalDue: Math.round(rows.reduce((s, r) => s + r.dueAmount, 0) * 100) / 100,
+      confirmedCount: rows.filter((r) => r.teacherConfirmed).length,
+    };
+
+    return res.json({ success: true, month, summary, payroll: rows });
+  } catch (err) {
+    console.error("getTeacherPayroll error:", err);
+    return res.status(500).json({ success: false, message: "শিক্ষক বেতন তালিকা লোড করা যায়নি।" });
+  }
+}
+
+// Mark Teacher Salary Paid & Generate Voucher (POST /api/finance/teacher-payroll/pay)
+async function payTeacherSalary(req, res) {
+  try {
+    const {
+      teacherUserId,
+      month,
+      amount,
+      currency = "BDT",
+      hoursWorked,
+      hourlyRate,
+      paymentMethod = "Bank Transfer",
+      reference = "",
+      note = "",
+      payoutDetails = null,
+    } = req.body || {};
+
+    if (!teacherUserId) {
+      return res.status(400).json({ success: false, message: "শিক্ষক নির্বাচন করা আবশ্যক।" });
+    }
+    const numericAmount = Number(amount);
+    if (!numericAmount || numericAmount <= 0) {
+      return res.status(400).json({ success: false, message: "সঠিক বেতনের পরিমাণ প্রদান করুন।" });
+    }
+
+    const usersCol = getUsersCollection();
+    const filter = ObjectId.isValid(teacherUserId)
+      ? { _id: new ObjectId(teacherUserId) }
+      : { _id: teacherUserId };
+    const teacher = await usersCol.findOne(filter, { projection: { password: 0, passwordHash: 0 } });
+    if (!teacher) {
+      return res.status(404).json({ success: false, message: "শিক্ষক পাওয়া যায়নি।" });
+    }
+
+    const salaryMonth = /^\d{4}-\d{2}$/.test(String(month || "").trim())
+      ? String(month).trim()
+      : getCurrentMonthKey();
+
+    const savedBank = teacher.paymentDetails?.bank || {};
+    const savedMfs = teacher.paymentDetails?.mfs || {};
+    const resolvedPayoutDetails = payoutDetails && typeof payoutDetails === "object"
+      ? {
+          bankName: String(payoutDetails.bankName || savedBank.bankName || "").trim(),
+          branchName: String(payoutDetails.branchName || savedBank.branchName || "").trim(),
+          accountHolderName: String(payoutDetails.accountHolderName || savedBank.accountHolderName || teacher.name || "").trim(),
+          accountNumber: String(payoutDetails.accountNumber || savedBank.accountNumber || "").trim(),
+          routingNumber: String(payoutDetails.routingNumber || savedBank.routingNumber || "").trim(),
+          mfsProvider: String(payoutDetails.mfsProvider || (savedMfs.bkash ? "bKash" : savedMfs.nagad ? "Nagad" : savedMfs.rocket ? "Rocket" : "")).trim(),
+          mfsNumber: String(payoutDetails.mfsNumber || savedMfs.bkash || savedMfs.nagad || savedMfs.rocket || "").trim(),
+          otherGateway: String(payoutDetails.otherGateway || teacher.paymentDetails?.otherGateway || "").trim(),
+        }
+      : {
+          bankName: savedBank.bankName || "",
+          branchName: savedBank.branchName || "",
+          accountHolderName: savedBank.accountHolderName || teacher.name || "",
+          accountNumber: savedBank.accountNumber || "",
+          routingNumber: savedBank.routingNumber || "",
+          mfsProvider: savedMfs.bkash ? "bKash" : savedMfs.nagad ? "Nagad" : savedMfs.rocket ? "Rocket" : "",
+          mfsNumber: savedMfs.bkash || savedMfs.nagad || savedMfs.rocket || "",
+          otherGateway: teacher.paymentDetails?.otherGateway || "",
+        };
+
+    const col = getTransactionsCollection();
+    const count = await col.countDocuments();
+    const year = new Date().getFullYear();
+    const voucherNo = `VCH-${year}-${String(count + 1).padStart(4, "0")}`;
+
+    const txDoc = {
+      voucherNo,
+      type: "expense",
+      categoryId: "",
+      categoryName: "শিক্ষক বেতন ও হাদিয়া (Teacher Salary)",
+      amount: numericAmount,
+      currency: String(currency || teacher.rateCurrency || "BDT").toUpperCase(),
+      date: new Date().toISOString().split("T")[0],
+      paymentMethod: String(paymentMethod || "Bank Transfer").trim(),
+      reference: String(reference || "").trim(),
+      transactionId: String(reference || "").trim(),
+      note:
+        String(note || "").trim() ||
+        `${salaryMonth} মাসিক বেতন (${Number(hoursWorked) || 0} ঘণ্টা × ${Number(hourlyRate ?? teacher.hourlyRate) || 0})`,
+      paidTo: teacher.name || "",
+      receivedFrom: "",
+      recipientUserId: String(teacher._id),
+      recipientRole: teacher.role || "teacher",
+      recipientEmail: String(teacher.email || "").toLowerCase().trim(),
+      teacherId: teacher.teacherId || "",
+      recipientDepartment: teacher.department || "",
+      recipientDesignation: teacher.designation || "",
+      salaryMonth,
+      hoursWorked: Number.isFinite(Number(hoursWorked)) ? Number(hoursWorked) : null,
+      hourlyRate: Number.isFinite(Number(hourlyRate)) ? Number(hourlyRate) : Number(teacher.hourlyRate) || 0,
+      payoutDetails: resolvedPayoutDetails,
+      teacherConfirmed: false,
+      teacherConfirmedAt: null,
+      createdBy: req.user?.name || req.user?.email || "সুপার অ্যাডমিন",
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    };
+
+    const insertRes = await col.insertOne(txDoc);
+
+    await recordAuditLog({
+      actor: req.user,
+      action: "TEACHER_SALARY_PAID",
+      target: {
+        type: "finance_transaction",
+        id: String(insertRes.insertedId),
+        name: `${teacher.name} (${salaryMonth})`,
+      },
+      details: { voucherNo, amount: numericAmount, currency: txDoc.currency, salaryMonth },
+      ip: req.ip,
+    }).catch(() => {});
+
+    return res.status(201).json({
+      success: true,
+      message: `বেতন পরিশোধিত হিসেবে সংরক্ষিত হয়েছে (ভাউচার: ${voucherNo})।`,
+      transaction: { ...txDoc, _id: String(insertRes.insertedId) },
+    });
+  } catch (err) {
+    console.error("payTeacherSalary error:", err);
+    return res.status(500).json({ success: false, message: "বেতন পরিশোধ সংরক্ষণ করতে সমস্যা হয়েছে।" });
+  }
+}
+
+// Teacher Confirms Receipt of Paid Salary (PATCH /api/finance/transactions/:id/confirm-receipt)
+async function confirmSalaryReceived(req, res) {
+  try {
+    const { id } = req.params;
+    if (!ObjectId.isValid(id)) {
+      return res.status(400).json({ success: false, message: "অকার্যকর লেনদেন আইডি।" });
+    }
+    const col = getTransactionsCollection();
+    const tx = await col.findOne({ _id: new ObjectId(id) });
+    if (!tx) {
+      return res.status(404).json({ success: false, message: "বেতন ভাউচারটি পাওয়া যায়নি।" });
+    }
+
+    const callerId = String(req.user?.id || "");
+    const callerEmail = String(req.user?.email || "").toLowerCase().trim();
+    const callerTid = String(req.user?.teacherId || "").trim();
+
+    const isOwner =
+      (callerId && String(tx.recipientUserId || "") === callerId) ||
+      (callerEmail && String(tx.recipientEmail || "").toLowerCase().trim() === callerEmail) ||
+      (callerTid && String(tx.teacherId || "").trim() === callerTid);
+
+    if (!isOwner && !["admin", "super_admin"].includes(String(req.user?.role || "").toLowerCase())) {
+      return res.status(403).json({
+        success: false,
+        message: "শুধুমাত্র প্রাপক শিক্ষক এই বেতন প্রাপ্তি নিশ্চিত করতে পারবেন।",
+      });
+    }
+
+    const now = new Date();
+    await col.updateOne(
+      { _id: tx._id },
+      {
+        $set: {
+          teacherConfirmed: true,
+          teacherConfirmedAt: now,
+          updatedAt: now,
+        },
+      }
+    );
+
+    await recordAuditLog({
+      actor: req.user,
+      action: "TEACHER_SALARY_CONFIRMED",
+      target: {
+        type: "finance_transaction",
+        id: String(tx._id),
+        name: `${tx.voucherNo || ""} (${tx.paidTo || callerEmail})`,
+      },
+      details: { amount: tx.amount, salaryMonth: tx.salaryMonth },
+      ip: req.ip,
+    }).catch(() => {});
+
+    return res.json({
+      success: true,
+      message: "বেতন প্রাপ্তি সফলভাবে নিশ্চিত করা হয়েছে!",
+      teacherConfirmed: true,
+      teacherConfirmedAt: now.toISOString(),
+    });
+  } catch (err) {
+    console.error("confirmSalaryReceived error:", err);
+    return res.status(500).json({ success: false, message: "বেতন প্রাপ্তি নিশ্চিত করতে সমস্যা হয়েছে।" });
+  }
+}
+
 module.exports = {
   getCategories,
   createCategory,
   updateCategory,
   deleteCategory,
   lookupTeacher,
+  lookupStudent,
   getTransactions,
   createTransaction,
   getMonthlyReport,
   getMyFinanceHistory,
   getUserFinanceHistory,
   getStudentFeeStatus,
+  getTeacherPayroll,
+  payTeacherSalary,
+  confirmSalaryReceived,
   remindGuardian,
   dispatchStudentMessage,
   deleteTransaction,

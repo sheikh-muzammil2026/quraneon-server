@@ -13,6 +13,7 @@ const {
   grantContactPermission,
   revokeContactPermission,
   updateHeartbeat,
+  updateTypingStatus,
 } = require("../controllers/messages.controller");
 const { authenticate } = require("../middleware/auth.middleware");
 const { requireSuperAdmin } = require("../middleware/rbac.middleware");
@@ -29,6 +30,7 @@ router.get("/contacts", authenticate, getContacts);
 router.get("/conversations", authenticate, getConversations);
 router.post("/conversations", authenticate, getOrCreateConversation);
 router.get("/:conversationId", authenticate, getConversationMessages);
+router.post("/:conversationId/typing", authenticate, updateTypingStatus);
 router.post("/:conversationId", authenticate, sendMessage);
 router.patch("/:conversationId", authenticate, toggleMessageReaction);
 router.patch("/:conversationId/react", authenticate, toggleMessageReaction);

@@ -19,6 +19,7 @@ const {
   uploadToCloudinary,
   destroyFromCloudinary,
 } = require("../utils/cloudinary");
+const { invalidateAuthUserCache } = require("../middleware/auth.middleware");
 
 const TEACHER_APP_OTP_PURPOSE = "teacher_application";
 
@@ -265,6 +266,7 @@ async function sendTeacherApplicationOtp(req, res) {
       getUsersCollection().findOne({
         email: normalizedEmail,
         role: "teacher",
+        status: { $nin: ["pending", "inactive"] },
       }),
     ]);
 
@@ -486,7 +488,56 @@ async function submitApplication(req, res) {
         ? String(countryOther || "").trim() || "অন্যান্য"
         : String(countryOfResidence || "").trim();
 
+    // Provision or update a pending teacher account in `users` so the applicant
+    // exists in pending state and cannot access dashboards until approved.
+    let linkedUserId = existingAccount ? String(existingAccount._id) : "";
+    const nowTs = new Date();
+
+    if (!existingAccount && passwordHash) {
+      const pendingTeacherUser = {
+        name: name.trim(),
+        email: normalizedEmail,
+        password: passwordHash,
+        role: "teacher",
+        status: "pending",
+        department: department.trim(),
+        designation: department.trim() ? `শিক্ষক (${department.trim()})` : "শিক্ষক",
+        phone: fullPhone,
+        qualification: qualification.trim(),
+        country: resolvedCountry,
+        image: photoUrl ? photoUrl.trim() : null,
+        emailVerified: true,
+        authProvider: "credentials",
+        createdAt: nowTs,
+        updatedAt: nowTs,
+      };
+      const insertedPending = await usersCollection.insertOne(pendingTeacherUser);
+      linkedUserId = String(insertedPending.insertedId);
+      invalidateAuthUserCache(normalizedEmail);
+    } else if (
+      existingAccount &&
+      ["pending", "inactive"].includes(String(existingAccount.status || "").toLowerCase())
+    ) {
+      const pendingPatch = {
+        name: name.trim() || existingAccount.name,
+        status: "pending",
+        department: department.trim(),
+        phone: fullPhone || existingAccount.phone || "",
+        qualification: qualification.trim(),
+        country: resolvedCountry || existingAccount.country || "",
+        image: photoUrl ? photoUrl.trim() : existingAccount.image || null,
+        emailVerified: true,
+        updatedAt: nowTs,
+      };
+      if (passwordHash) pendingPatch.password = passwordHash;
+      await usersCollection.updateOne({ _id: existingAccount._id }, { $set: pendingPatch });
+      linkedUserId = String(existingAccount._id);
+      invalidateAuthUserCache(normalizedEmail);
+      invalidateAuthUserCache(linkedUserId);
+    }
+
     const applicationDoc = {
+      userId: linkedUserId,
       name: name.trim(),
       fatherName: fatherName ? fatherName.trim() : "",
       dateOfBirth: dateOfBirth || "",
@@ -634,21 +685,39 @@ async function approveApplication(req, res) {
       teacherId = await generateNextTeacherId();
     }
 
-    // 1. Update Application status
+    const {
+      teacherCategory = "",
+      hourlyRate = 0,
+      rateCurrency = "BDT",
+    } = req.body || {};
+    const cleanCategoryFinal = String(teacherCategory || application.department || "General").trim();
+    const numericHourlyRate = Number(hourlyRate);
+    const resolvedHourlyRate =
+      Number.isFinite(numericHourlyRate) && numericHourlyRate >= 0 ? numericHourlyRate : 0;
+    const resolvedRateCurrency = String(rateCurrency || "BDT").toUpperCase().trim() || "BDT";
+
+    // 1. Update Application status and remove stored passwordHash once activated
     await applicationsCollection.updateOne(query, {
       $set: {
         status: "approved",
         teacherId,
+        teacherCategory: cleanCategoryFinal,
+        hourlyRate: resolvedHourlyRate,
+        rateCurrency: resolvedRateCurrency,
         approvedAt: new Date(),
         updatedAt: new Date(),
       },
+      $unset: { passwordHash: "" },
     });
 
     // 2. Link or auto-create active teacher user in MongoDB users collection with passwordHash
     const userEmail = application.email.toLowerCase().trim();
     const existingUser = await usersCollection.findOne({ email: userEmail });
 
+    let resolvedTeacherUserId = existingUser ? String(existingUser._id) : "";
+
     if (existingUser) {
+      const existingStatusLower = String(existingUser.status || "").toLowerCase();
       const updatePatch = {
         role:
           existingUser.role === "admin" || existingUser.role === "super_admin"
@@ -657,6 +726,9 @@ async function approveApplication(req, res) {
         status: existingUser.status === "suspended" ? "suspended" : "active",
         teacherId,
         department: application.department,
+        teacherCategory: cleanCategoryFinal,
+        hourlyRate: resolvedHourlyRate,
+        rateCurrency: resolvedRateCurrency,
         phone: application.phone || existingUser.phone,
         qualification: application.qualification,
         country: application.countryOfResidence || existingUser.country || "",
@@ -664,13 +736,16 @@ async function approveApplication(req, res) {
         emailVerified: true,
         updatedAt: new Date(),
       };
-      if (!existingUser.password && application.passwordHash) {
+      if (
+        application.passwordHash &&
+        (!existingUser.password || existingStatusLower === "pending" || existingStatusLower === "inactive")
+      ) {
         updatePatch.password = application.passwordHash;
       }
 
       await usersCollection.updateOne({ _id: existingUser._id }, { $set: updatePatch });
     } else {
-      await usersCollection.insertOne({
+      const insertedTeacher = await usersCollection.insertOne({
         name: application.name,
         email: userEmail,
         ...(application.passwordHash ? { password: application.passwordHash } : {}),
@@ -678,6 +753,9 @@ async function approveApplication(req, res) {
         status: "active",
         teacherId,
         department: application.department,
+        teacherCategory: cleanCategoryFinal,
+        hourlyRate: resolvedHourlyRate,
+        rateCurrency: resolvedRateCurrency,
         designation: application.department ? `শিক্ষক (${application.department})` : "শিক্ষক",
         phone: application.phone || "",
         qualification: application.qualification || "",
@@ -688,7 +766,18 @@ async function approveApplication(req, res) {
         createdAt: new Date(),
         updatedAt: new Date(),
       });
+      resolvedTeacherUserId = String(insertedTeacher.insertedId);
     }
+
+    if (resolvedTeacherUserId && String(application.userId || "") !== resolvedTeacherUserId) {
+      await applicationsCollection.updateOne(query, {
+        $set: { userId: resolvedTeacherUserId },
+      });
+    }
+
+    // Invalidate auth cache so newly activated teacher can log in immediately
+    invalidateAuthUserCache(userEmail);
+    if (resolvedTeacherUserId) invalidateAuthUserCache(resolvedTeacherUserId);
 
     // 2b. Non-blocking automated Welcome Email to the approved teacher
     setImmediate(() => {

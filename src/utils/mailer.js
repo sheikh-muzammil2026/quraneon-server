@@ -605,7 +605,9 @@ async function sendStudentWelcomeEmail({
   const safeName = escapeHtml(studentName || "Student");
   const safeStudentId = escapeHtml(studentId || "—");
   const safeCourse = escapeHtml(courseTitle || "Online Course");
-  const loginUrl = `${String(BRANDING.siteUrl || "https://quraneon.com").replace(/\/+$/, "")}/login`;
+  const siteBase = String(BRANDING.siteUrl || "https://quraneon.com").replace(/\/+$/, "");
+  const loginUrl = `${siteBase}/login`;
+  const dashboardUrl = `${siteBase}/dashboard/student/overview`;
   const isUnpaid = String(paymentStatus || "").toLowerCase() === "unpaid";
 
   const html = `
@@ -660,7 +662,8 @@ async function sendStudentWelcomeEmail({
             </a>
           </div>
           <p style="font-size:12px;line-height:1.6;color:#64748b;margin:0;">
-            Direct Login URL: <a href="${loginUrl}" style="color:#0D47A1;">${loginUrl}</a><br/>
+            Login Portal: <a href="${loginUrl}" style="color:#0D47A1;">${loginUrl}</a><br/>
+            Student Dashboard: <a href="${dashboardUrl}" style="color:#0D47A1;">${dashboardUrl}</a><br/>
             Need assistance? Reply to ${CONTACT_EMAIL} or message us on WhatsApp at ${CONTACT_WHATSAPP}.
           </p>
         </div>
@@ -678,7 +681,7 @@ async function sendStudentWelcomeEmail({
     ccEmails,
     subject: `[${INSTITUTE_NAME_EN}] Welcome! Your Course Enrollment Is Approved (ID: ${studentId || "Active"})`,
     html,
-    text: `Assalamu Alaikum ${studentName},\n\nYour enrollment for ${courseTitle} at ${INSTITUTE_NAME_EN} (${INSTITUTE_NAME_BN}) has been approved!\nStudent ID: ${studentId}\nLogin Portal: ${loginUrl}\n\nSign in using your registered email (${toEmail}) and password to view your classes and teacher assignment.\n\nContact: ${CONTACT_EMAIL} | WhatsApp: ${CONTACT_WHATSAPP}`,
+    text: `Assalamu Alaikum ${studentName},\n\nYour enrollment for ${courseTitle} at ${INSTITUTE_NAME_EN} (${INSTITUTE_NAME_BN}) has been approved!\nStudent ID: ${studentId}\nLogin Portal: ${loginUrl}\nStudent Dashboard: ${dashboardUrl}\n\nSign in using your registered email (${toEmail}) and password to view your classes and teacher assignment.\n\nContact: ${CONTACT_EMAIL} | WhatsApp: ${CONTACT_WHATSAPP}`,
     label: "Student Approval Welcome Email",
   });
 }
@@ -692,7 +695,9 @@ async function sendTeacherWelcomeEmail({
   const safeName = escapeHtml(teacherName || "Instructor");
   const safeTeacherId = escapeHtml(teacherId || "—");
   const safeDept = escapeHtml(department || "Academic Faculty");
-  const loginUrl = `${String(BRANDING.siteUrl || "https://quraneon.com").replace(/\/+$/, "")}/login`;
+  const siteBase = String(BRANDING.siteUrl || "https://quraneon.com").replace(/\/+$/, "");
+  const loginUrl = `${siteBase}/login`;
+  const dashboardUrl = `${siteBase}/dashboard/teacher/overview`;
 
   const html = `
     <!DOCTYPE html>
@@ -746,7 +751,8 @@ async function sendTeacherWelcomeEmail({
             </a>
           </div>
           <p style="font-size:12px;line-height:1.6;color:#64748b;margin:0;">
-            Direct Login URL: <a href="${loginUrl}" style="color:#0D47A1;">${loginUrl}</a><br/>
+            Login Portal: <a href="${loginUrl}" style="color:#0D47A1;">${loginUrl}</a><br/>
+            Teacher Dashboard: <a href="${dashboardUrl}" style="color:#0D47A1;">${dashboardUrl}</a><br/>
             For coordination, contact ${CONTACT_EMAIL} or WhatsApp ${CONTACT_WHATSAPP}.
           </p>
         </div>
@@ -763,7 +769,7 @@ async function sendTeacherWelcomeEmail({
     toEmail,
     subject: `[${INSTITUTE_NAME_EN}] Welcome to Our Faculty! Teacher Application Approved (ID: ${teacherId || "Active"})`,
     html,
-    text: `Assalamu Alaikum ${teacherName},\n\nWelcome to ${INSTITUTE_NAME_EN} (${INSTITUTE_NAME_BN})! Your teacher application has been approved.\nTeacher ID: ${teacherId}\nDepartment: ${department}\nLogin Portal: ${loginUrl}\n\nSign in using your email (${toEmail}) and password to access your Teacher Dashboard.\n\nContact: ${CONTACT_EMAIL} | WhatsApp: ${CONTACT_WHATSAPP}`,
+    text: `Assalamu Alaikum ${teacherName},\n\nWelcome to ${INSTITUTE_NAME_EN} (${INSTITUTE_NAME_BN})! Your teacher application has been approved.\nTeacher ID: ${teacherId}\nDepartment: ${department}\nLogin Portal: ${loginUrl}\nTeacher Dashboard: ${dashboardUrl}\n\nSign in using your email (${toEmail}) and password to access your Teacher Dashboard.\n\nContact: ${CONTACT_EMAIL} | WhatsApp: ${CONTACT_WHATSAPP}`,
     label: "Teacher Approval Welcome Email",
   });
 }

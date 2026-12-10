@@ -13,6 +13,13 @@ const { recordAuditLog, getAuditLogs } = require("../services/auditLog.service")
 const { getCloudinaryConfig, uploadToCloudinary } = require("../utils/cloudinary");
 const { validateEmailSyntax } = require("../utils/emailVerify");
 const { invalidateAuthUserCache } = require("../middleware/auth.middleware");
+const {
+  ONLINE_THRESHOLD_MS,
+  isUserOnline,
+  getAttendanceMetricsForUser,
+  getAttendanceMetricsBatch,
+  getInstituteAttendanceSummary,
+} = require("../utils/attendanceMetrics");
 
 const ALLOWED_AVATAR_MIMES = [
   "data:image/jpeg;base64,",
@@ -43,9 +50,11 @@ async function getDashboardStats(req, res) {
       totalSuperAdmins,
       pendingEnrollments,
       pendingApps,
+      onlineUsersCount,
+      attendanceSummary,
     ] = await Promise.all([
-      usersCollection.countDocuments({ role: "student" }).catch(() => 0),
-      usersCollection.countDocuments({ role: "teacher" }).catch(() => 0),
+      usersCollection.countDocuments({ role: "student", status: { $ne: "pending" } }).catch(() => 0),
+      usersCollection.countDocuments({ role: "teacher", status: { $ne: "pending" } }).catch(() => 0),
       coursesCollection
         .countDocuments({
           $or: [
@@ -69,6 +78,20 @@ async function getDashboardStats(req, res) {
         ? teacherApplicationsCollection.countDocuments({ status: "pending" })
         : Promise.resolve(0)
       ).catch(() => 0),
+      usersCollection
+        .countDocuments({
+          status: { $nin: ["inactive", "suspended", "pending"] },
+          lastActiveAt: { $gte: new Date(Date.now() - ONLINE_THRESHOLD_MS) },
+        })
+        .catch(() => 0),
+      getInstituteAttendanceSummary().catch(() => ({
+        teacherApprovedLeaveDays: 0,
+        teacherMissedClasses: 0,
+        studentApprovedLeaveDays: 0,
+        studentMissedClasses: 0,
+        totalApprovedLeaveDays: 0,
+        totalMissedClasses: 0,
+      })),
     ]);
 
     res.json({
@@ -84,6 +107,13 @@ async function getDashboardStats(req, res) {
         totalSuperAdmins: totalSuperAdmins || 0,
         pendingEnrollments: pendingEnrollments || 0,
         pendingTeacherApplications: pendingApps || 0,
+        onlineUsersCount: onlineUsersCount || 0,
+        totalApprovedLeaveDays: attendanceSummary.totalApprovedLeaveDays || 0,
+        totalMissedClasses: attendanceSummary.totalMissedClasses || 0,
+        teacherApprovedLeaveDays: attendanceSummary.teacherApprovedLeaveDays || 0,
+        teacherMissedClasses: attendanceSummary.teacherMissedClasses || 0,
+        studentApprovedLeaveDays: attendanceSummary.studentApprovedLeaveDays || 0,
+        studentMissedClasses: attendanceSummary.studentMissedClasses || 0,
       },
     });
   } catch (error) {
@@ -100,7 +130,7 @@ async function getPublicFaculty(req, res) {
       .find(
         {
           role: "teacher",
-          status: { $nin: ["inactive", "suspended"] },
+          status: { $nin: ["inactive", "suspended", "pending"] },
         },
         {
           projection: {
@@ -134,8 +164,8 @@ async function getAllUsers(req, res) {
     const { role, search, includeInactive } = req.query;
     const query = {};
     if (role && role !== "all") query.role = role;
-    if (role === "student" && includeInactive !== "true") {
-      query.status = { $nin: ["inactive", "suspended"] };
+    if ((role === "student" || role === "teacher") && includeInactive !== "true") {
+      query.status = { $nin: ["inactive", "suspended", "pending"] };
     }
     if (search) {
       query.$or = [
@@ -147,7 +177,24 @@ async function getAllUsers(req, res) {
     const users = await usersCollection
       .find(query, { projection: { password: 0, passwordHash: 0 } })
       .toArray();
-    res.json(users);
+
+    const metricsMap = await getAttendanceMetricsBatch(users);
+    const enrichedUsers = users.map((u) => {
+      const uid = String(u._id);
+      return {
+        ...u,
+        isOnline: isUserOnline(u.lastActiveAt),
+        attendanceMetrics: metricsMap.get(uid) || {
+          approvedLeaveDays: 0,
+          approvedLeaveCount: 0,
+          missedClasses: 0,
+          presentClasses: 0,
+          lateClasses: 0,
+        },
+      };
+    });
+
+    res.json(enrichedUsers);
   } catch (error) {
     console.error("Error fetching users:", error);
     res.status(500).json({ success: false, message: "Internal Server Error" });
@@ -277,11 +324,19 @@ async function getUserById(req, res) {
       assignments = [];
     }
 
+    const attendanceMetrics = await getAttendanceMetricsForUser(user);
+
     return res.json({
       success: true,
-      user: { ...user, _id: userIdStr },
+      user: {
+        ...user,
+        _id: userIdStr,
+        isOnline: isUserOnline(user.lastActiveAt),
+        attendanceMetrics,
+      },
       enrollments,
       assignments,
+      attendanceMetrics,
     });
   } catch (error) {
     console.error("GET /api/users/users/:id error:", error);
@@ -770,14 +825,108 @@ async function updateUserContact(req, res) {
   }
 }
 
+// Lightweight online presence endpoint (GET /api/users/online-status)
+async function getOnlineStatus(req, res) {
+  try {
+    const usersCollection = getUsersCollection();
+    const cutoff = new Date(Date.now() - ONLINE_THRESHOLD_MS);
+    const activeDocs = await usersCollection
+      .find(
+        {
+          status: { $nin: ["inactive", "suspended", "pending"] },
+          lastActiveAt: { $gte: cutoff },
+        },
+        { projection: { _id: 1, email: 1, lastActiveAt: 1 } }
+      )
+      .toArray();
+
+    const onlineUserIds = activeDocs.map((u) => String(u._id));
+    const onlineEmails = activeDocs
+      .map((u) => String(u.email || "").toLowerCase().trim())
+      .filter(Boolean);
+
+    return res.json({
+      success: true,
+      onlineCount: onlineUserIds.length,
+      onlineUserIds,
+      onlineEmails,
+    });
+  } catch (error) {
+    console.error("GET /api/users/online-status error:", error);
+    return res.status(500).json({ success: false, onlineUserIds: [], onlineEmails: [] });
+  }
+}
+
+// Update Teacher Category & Hourly Rate (Admin / Super Admin)
+async function updateTeacherCompensation(req, res) {
+  try {
+    const { id } = req.params;
+    const { teacherCategory, hourlyRate, rateCurrency } = req.body || {};
+    const usersCollection = getUsersCollection();
+    const filter = ObjectId.isValid(id) ? { _id: new ObjectId(id) } : { _id: id };
+
+    const existing = await usersCollection.findOne(filter);
+    if (!existing) {
+      return res.status(404).json({ success: false, message: "শিক্ষক পাওয়া যায়নি।" });
+    }
+
+    const updateFields = { updatedAt: new Date() };
+    if (teacherCategory !== undefined) {
+      updateFields.teacherCategory = String(teacherCategory || "").trim();
+    }
+    if (hourlyRate !== undefined) {
+      const parsed = Number(hourlyRate);
+      if (Number.isNaN(parsed) || parsed < 0) {
+        return res.status(400).json({ success: false, message: "সঠিক ঘণ্টাপ্রতি বেতন হার প্রদান করুন।" });
+      }
+      updateFields.hourlyRate = parsed;
+    }
+    if (rateCurrency !== undefined) {
+      updateFields.rateCurrency = String(rateCurrency || "BDT").toUpperCase().trim() || "BDT";
+    }
+
+    await usersCollection.updateOne(filter, { $set: updateFields });
+    const updated = await usersCollection.findOne(filter, {
+      projection: { password: 0, passwordHash: 0 },
+    });
+
+    await recordAuditLog({
+      actor: req.user,
+      action: "TEACHER_COMPENSATION_UPDATED",
+      target: {
+        type: "user",
+        id: String(existing._id),
+        name: existing.name || existing.email,
+      },
+      details: {
+        teacherCategory: updated?.teacherCategory,
+        hourlyRate: updated?.hourlyRate,
+        rateCurrency: updated?.rateCurrency,
+      },
+      ip: req.ip,
+    }).catch(() => {});
+
+    return res.json({
+      success: true,
+      message: "শিক্ষকের ক্যাটাগরি ও ঘণ্টাপ্রতি বেতন হার হালনাগাদ হয়েছে।",
+      user: { ...updated, _id: String(updated._id), id: String(updated._id) },
+    });
+  } catch (error) {
+    console.error("updateTeacherCompensation error:", error);
+    return res.status(500).json({ success: false, message: "বেতন হার হালনাগাদ করতে সমস্যা হয়েছে।" });
+  }
+}
+
 module.exports = {
   getDashboardStats,
   getPublicFaculty,
+  getOnlineStatus,
   getAllUsers,
   getUserById,
   updateUserRole,
   toggleUserStatus,
   updateUserContact,
+  updateTeacherCompensation,
   deleteUser,
   fetchAuditLogs,
   uploadUserAvatar,

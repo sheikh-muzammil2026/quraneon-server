@@ -6,12 +6,16 @@ const {
   updateCategory,
   deleteCategory,
   lookupTeacher,
+  lookupStudent,
   getTransactions,
   createTransaction,
   getMonthlyReport,
   getMyFinanceHistory,
   getUserFinanceHistory,
   getStudentFeeStatus,
+  getTeacherPayroll,
+  payTeacherSalary,
+  confirmSalaryReceived,
   remindGuardian,
   dispatchStudentMessage,
   deleteTransaction,
@@ -25,8 +29,11 @@ router.post("/categories", authenticate, createCategory);
 router.patch("/categories/:id", authenticate, updateCategory);
 router.delete("/categories/:id", authenticate, deleteCategory);
 
-// Teacher Lookup, Monthly Report & Role-Based History
+// Teacher & Student Auto-Lookup, Payroll, Monthly Report & Role-Based History
 router.get("/lookup-teacher", authenticate, requireAdmin, lookupTeacher);
+router.get("/lookup-student", authenticate, requireAdmin, lookupStudent);
+router.get("/teacher-payroll", authenticate, requireAdmin, getTeacherPayroll);
+router.post("/teacher-payroll/pay", authenticate, requireAdmin, payTeacherSalary);
 router.get("/monthly-report", authenticate, requireAdmin, getMonthlyReport);
 router.get("/student-fee-status", authenticate, requireAdmin, getStudentFeeStatus);
 router.post("/remind-guardian", authenticate, requireAdmin, remindGuardian);
@@ -37,6 +44,7 @@ router.get("/user-history/:userId", authenticate, requireAdmin, getUserFinanceHi
 // Transactions
 router.get("/transactions", getTransactions);
 router.post("/transactions", authenticate, createTransaction);
+router.patch("/transactions/:id/confirm-receipt", authenticate, confirmSalaryReceived);
 router.delete("/transactions/:id", authenticate, deleteTransaction);
 
 module.exports = router;
